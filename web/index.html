@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Monopoly</title>
+  <link rel="icon" href="data:,">
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; width: 100%; height: 100%; overflow: hidden;
+      background: #0c1220; color: #fff; font-family: monospace;
+    }
+    #stage {
+      position: relative; width: 100vw; height: 100vh; height: 100dvh;
+      background: #000; overflow: hidden;
+    }
+    #canvas {
+      display: block; width: 100%; height: 100%;
+      border: 0; outline: none; touch-action: none;
+    }
+    #kb {
+      position: fixed; left: -9999px; top: 0; width: 1px; height: 1px;
+      opacity: 0; font-size: 16px; border: 0; padding: 0;
+    }
+    #loading {
+      position: absolute; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      color: #ffd700; font-size: 18px; letter-spacing: 2px;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+    <input id="kb" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+    <div id="loading">LOADING MONOPOLY...</div>
+  </div>
+  <script>
+    const stage = document.getElementById('stage');
+    const loading = document.getElementById('loading');
+    const canvas = document.getElementById('canvas');
+    const kb = document.getElementById('kb');
+    let ready = false;
+
+    function computeSize() {
+      const vw = Math.max(1, stage.clientWidth || window.innerWidth);
+      const vh = Math.max(1, stage.clientHeight || window.innerHeight);
+      const shortSide = Math.min(vw, vh);
+      // Keep logical short side >= 720 so board & menus fit cleanly in both
+      // portrait (~720x1500) and landscape (~1500x720) without tiny UI.
+      const scale = shortSide < 720 ? (720 / shortSide) : 1;
+      const w = Math.round(vw * scale);
+      const h = Math.round(vh * scale);
+      return [w, h];
+    }
+
+    function syncResize() {
+      const [w, h] = computeSize();
+      if (ready && canvas.width === w && canvas.height === h) return;
+      if (ready && Module._mono_web_resize) {
+        Module._mono_web_resize(w, h);
+      } else {
+        canvas.width = w;
+        canvas.height = h;
+      }
+    }
+
+    function canvasCoords(clientX, clientY) {
+      const r = canvas.getBoundingClientRect();
+      return [
+        (clientX - r.left) * (canvas.width / Math.max(1, r.width)),
+        (clientY - r.top) * (canvas.height / Math.max(1, r.height))
+      ];
+    }
+
+    function handleTap(clientX, clientY) {
+      if (!ready || !Module._mono_web_tap) return;
+      const [x, y] = canvasCoords(clientX, clientY);
+      const mode = Module._mono_web_tap(x, y);
+      if (mode > 0) {
+        kb.inputMode = (mode === 2) ? 'numeric' : 'text';
+        kb.type = (mode === 2) ? 'tel' : 'text';
+        if (Module._mono_web_get_text) {
+          kb.value = Module.UTF8ToString(Module._mono_web_get_text());
+        }
+        kb.focus({ preventScroll: true });
+        try { kb.setSelectionRange(kb.value.length, kb.value.length); } catch (_) {}
+      } else if (document.activeElement === kb) {
+        kb.blur();
+        canvas.focus();
+      }
+    }
+
+    canvas.addEventListener('touchend', e => {
+      if (e.changedTouches && e.changedTouches.length > 0) {
+        const t = e.changedTouches[0];
+        handleTap(t.clientX, t.clientY);
+      }
+    }, { passive: true });
+
+    canvas.addEventListener('mousedown', e => {
+      handleTap(e.clientX, e.clientY);
+    });
+
+    kb.addEventListener('input', () => {
+      if (ready && Module.ccall) {
+        Module.ccall('mono_web_set_text', null, ['string'], [kb.value]);
+      }
+    });
+
+    kb.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        kb.blur();
+        canvas.focus();
+      }
+      e.stopPropagation();
+    });
+
+    canvas.addEventListener('webglcontextlost', e => {
+      e.preventDefault();
+      loading.style.display = 'flex';
+      loading.textContent = 'WebGL context lost — reload page';
+    });
+
+    window.addEventListener('resize', () => setTimeout(syncResize, 60));
+    window.addEventListener('orientationchange', () => setTimeout(syncResize, 150));
+
+    var Module = {
+      canvas: canvas,
+      onRuntimeInitialized() {
+        ready = true;
+        loading.style.display = 'none';
+        setTimeout(syncResize, 0);
+        canvas.focus();
+      },
+      setStatus(text) {
+        if (text) loading.textContent = text;
+      }
+    };
+    syncResize();
+  </script>
+  <script async src="mono.js"></script>
+</body>
+</html>

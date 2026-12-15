@@ -1,0 +1,43 @@
+# Neon Circuit - a compact 24-square custom board.
+# Demonstrates the format: groups, every square type, both card decks,
+# and a board-specific background look (plasma pattern).
+# Fields are separated by '|'; \n inside a field becomes a line break.
+
+name | Neon Circuit
+look | plasma | 0x120C2A | 0x0E6B6B | 0xE06C2A | 3.20 | 0.35
+
+group | Cyan    | 0x2BC4C4
+group | Magenta | 0xC42B9A
+group | Lime    | 0x8FD42B
+group | Amber   | 0xE0A22B
+
+go        | START
+property  | Neon Loop      | 0 | 60  | 50  | 2,10,30,90,160,250
+treasury  | Vault
+property  | Circuit Row    | 0 | 60  | 50  | 4,20,60,180,320,450
+tax       | Power Levy     | 200
+railroad  | Data Line      | 200 | 25,50,100,200
+property  | Cyber Way      | 1 | 100 | 50  | 6,30,90,270,400,550
+fortune   | Glitch
+property  | Chrome Ave     | 1 | 100 | 50  | 6,30,90,270,400,550
+property  | Laser Lane     | 1 | 120 | 50  | 8,40,100,300,450,600
+jail      | Firewall
+property  | Pulse St       | 2 | 140 | 100 | 10,50,150,450,625,750
+utility   | Grid Node      | 150 | 4,10
+property  | Vector Blvd    | 2 | 140 | 100 | 10,50,150,450,625,750
+property  | Matrix Pl      | 2 | 160 | 100 | 12,60,180,500,700,900
+railroad  | Fiber Line     | 200 | 25,50,100,200
+fortune   | Glitch
+property  | Quantum Sq     | 3 | 180 | 100 | 14,70,200,550,750,950
+treasury  | Vault
+property  | Cipher Ct      | 3 | 180 | 100 | 14,70,200,550,750,950
+parking   | Recharge
+property  | Overclock Dr   | 3 | 200 | 100 | 16,80,220,600,800,1000
+gotojail  | Lockdown
+property  | Singularity    | 3 | 240 | 100 | 20,100,300,750,925,1100
+
+card | fortune  | advance    | 0  | 0 | Advance to START.\nCollect $200.
+card | fortune  | money      | 50 | 0 | Data salvage: collect $50.
+card | treasury | go-jail    | 0  | 0 | Security breach. Go to Firewall.
+card | treasury | pay-each   | 25 | 0 | Round of drinks: pay $25 per player.
+card | treasury | jail-free  | 0  | 0 | Firewall bypass. Keep this card.

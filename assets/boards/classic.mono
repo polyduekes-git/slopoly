@@ -1,0 +1,84 @@
+name | Classic
+look | swirl | 0x0C1220 | 0x17485A | 0x7A5C1A | 2.00 | 0.25
+group | Brick | 0x955436FF
+group | Slate | 0xA5B0B5FF
+group | Violet | 0x962C7FFF
+group | Orange | 0xE8912DFF
+group | Ruby | 0xD4342AFF
+group | Gold | 0xEEDC52FF
+group | Jade | 0x1B9E77FF
+group | Sapphire | 0x3F51B5FF
+group | Railroads | 0x22333BFF
+group | Utilities | 0x8D99A6FF
+go | GO
+property | Brick\nLane | 0 | 60 | 50 | 2,10,30,90,160,250
+treasury | Treasury
+property | Cobble\nStreet | 0 | 60 | 50 | 4,20,60,180,320,450
+tax | Income\nTax | 200
+railroad | North\nLine | 200 | 25,50,100,200 | 8
+property | Oak\nAvenue | 1 | 100 | 50 | 6,30,90,270,400,550
+fortune | Fortune
+property | Elm\nAvenue | 1 | 100 | 50 | 6,30,90,270,400,550
+property | Pine\nAvenue | 1 | 120 | 50 | 8,40,100,300,450,600
+jail | Jail
+property | Neon\nBlvd | 2 | 140 | 100 | 10,50,150,450,625,750
+utility | Power\nCo. | 150 | 4,10 | 9
+property | Arcade\nRoad | 2 | 140 | 100 | 10,50,150,450,625,750
+property | Pixel\nPlace | 2 | 160 | 100 | 12,60,180,500,700,900
+railroad | East\nLine | 200 | 25,50,100,200 | 8
+property | Joker\nStreet | 3 | 180 | 100 | 14,70,200,550,750,950
+treasury | Treasury
+property | Ace\nAvenue | 3 | 180 | 100 | 14,70,200,550,750,950
+property | King\nRoad | 3 | 200 | 100 | 16,80,220,600,800,1000
+parking | Free\nParking
+property | Ruby\nRow | 4 | 220 | 150 | 18,90,250,700,875,1050
+fortune | Fortune
+property | Garnet\nWay | 4 | 220 | 150 | 18,90,250,700,875,1050
+property | Crimson\nSquare | 4 | 240 | 150 | 20,100,300,750,925,1100
+railroad | South\nLine | 200 | 25,50,100,200 | 8
+property | Amber\nAvenue | 5 | 260 | 150 | 22,110,330,800,975,1150
+property | Topaz\nTerrace | 5 | 260 | 150 | 22,110,330,800,975,1150
+utility | Water\nWorks | 150 | 4,10 | 9
+property | Gold\nGardens | 5 | 280 | 150 | 24,120,360,850,1025,1200
+gotojail | Go To\nJail
+property | Jade\nRoad | 6 | 300 | 200 | 26,130,390,900,1100,1275
+property | Emerald\nStreet | 6 | 300 | 200 | 26,130,390,900,1100,1275
+treasury | Treasury
+property | Verdant\nPark | 6 | 320 | 200 | 28,150,450,1000,1200,1400
+railroad | West\nLine | 200 | 25,50,100,200 | 8
+fortune | Fortune
+property | Sapphire\nHeights | 7 | 350 | 200 | 35,175,500,1100,1300,1500
+tax | Luxury\nTax | 100
+property | Royal\nFlush | 7 | 400 | 200 | 50,200,600,1400,1700,2000
+card | fortune | advance | 0 | 0 | Advance to GO.\nCollect $200.
+card | fortune | advance | 24 | 0 | Advance to\nCrimson Square.
+card | fortune | advance | 11 | 0 | Advance to\nNeon Blvd.
+card | fortune | nearest-util | 0 | 0 | Advance to the nearest\nutility. Pay 10x dice.
+card | fortune | nearest-rail | 0 | 0 | Advance to the nearest\nline. Pay double rent.
+card | fortune | nearest-rail | 0 | 0 | Advance to the nearest\nline. Pay double rent.
+card | fortune | money | 50 | 0 | The bank pays you\na dividend of $50.
+card | fortune | jail-free | 0 | 0 | Get out of jail free.
+card | fortune | move | -3 | 0 | Go back 3 spaces.
+card | fortune | go-jail | 0 | 0 | Go directly to jail.
+card | fortune | repairs | 25 | 100 | General repairs:\n$25 per house,\n$100 per hotel.
+card | fortune | money | -15 | 0 | Speeding fine: $15.
+card | fortune | advance | 5 | 0 | Take a trip to\nNorth Line.
+card | fortune | advance | 39 | 0 | Advance to\nRoyal Flush.
+card | fortune | pay-each | 50 | 0 | Elected chairman.\nPay each player $50.
+card | fortune | money | 150 | 0 | Your loan matures.\nCollect $150.
+card | treasury | advance | 0 | 0 | Advance to GO.\nCollect $200.
+card | treasury | money | 200 | 0 | Bank error in your\nfavour. Collect $200.
+card | treasury | money | -50 | 0 | Doctor's fee. Pay $50.
+card | treasury | money | 50 | 0 | Stock sale.\nCollect $50.
+card | treasury | jail-free | 0 | 0 | Get out of jail free.
+card | treasury | go-jail | 0 | 0 | Go directly to jail.
+card | treasury | money | 100 | 0 | Holiday fund matures.\nCollect $100.
+card | treasury | money | 20 | 0 | Tax refund.\nCollect $20.
+card | treasury | pay-each | -10 | 0 | It's your birthday.\nCollect $10 from\neach player.
+card | treasury | money | 100 | 0 | Insurance matures.\nCollect $100.
+card | treasury | money | -100 | 0 | Hospital fees.\nPay $100.
+card | treasury | money | -50 | 0 | School fees.\nPay $50.
+card | treasury | money | 25 | 0 | Consultancy fee.\nCollect $25.
+card | treasury | repairs | 40 | 115 | Street repairs:\n$40 per house,\n$115 per hotel.
+card | treasury | money | 10 | 0 | Beauty contest.\nCollect $10.
+card | treasury | money | 100 | 0 | You inherit $100.
