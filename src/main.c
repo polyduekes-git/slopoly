@@ -333,7 +333,7 @@ static void scan_boards(AppState *app)
     const char *dirs[] = { "assets/boards", "monopoly/assets/boards" };
     for (int d = 0; d < 2; d++) {
         if (!DirectoryExists(dirs[d])) continue;
-        FilePathList fl = LoadDirectoryFilesEx(dirs[d], "*.mono", false);
+        FilePathList fl = LoadDirectoryFilesEx(dirs[d], ".mono", false);
         for (unsigned i = 0; i < fl.count && app->menu.board_count < MENU_MAX_BOARDS; i++) {
             char name[40];
             mono_str_copy(name, sizeof name, GetFileName(fl.paths[i]));
