@@ -12,17 +12,41 @@ typedef struct {
     size_t   cap;
     size_t   n;
     int      overflow;
+    int      dynamic;       // grow buf as needed (single-pass encode)
 } W;
+
+static int w_reserve(W *w, size_t need)
+{
+    if (need <= w->cap) return 1;
+    size_t cap = w->cap ? w->cap : 4096;
+    while (cap < need) {
+        if (cap > ((size_t)-1) / 2) { cap = need; break; }
+        cap *= 2;
+    }
+    uint8_t *nb = realloc(w->buf, cap);
+    if (!nb) return 0;
+    w->buf = nb;
+    w->cap = cap;
+    return 1;
+}
 
 static void w_bytes(W *w, const void *src, size_t len)
 {
     if (w->overflow) return;
-    if (w->n + len > w->cap) {
+    if (len > (size_t)-1 - w->n) { w->overflow = 1; return; }
+    size_t need = w->n + len;
+    if (w->dynamic) {
+        if (!w_reserve(w, need)) { w->overflow = 1; return; }
+        if (len) memcpy(w->buf + w->n, src, len);
+        w->n = need;
+        return;
+    }
+    if (need > w->cap) {
         if (w->buf) { w->overflow = 1; return; }
     } else if (w->buf) {
         memcpy(w->buf + w->n, src, len);
     }
-    w->n += len;
+    w->n = need;
 }
 
 static void w8(W *w, uint8_t v) { w_bytes(w, &v, 1); }
@@ -67,14 +91,14 @@ static uint8_t r8(R *r)
 
 static uint16_t r16(R *r)
 {
-    uint8_t b[2];
+    uint8_t b[2] = { 0 };
     r_bytes(r, b, 2);
     return (uint16_t)(b[0] | (b[1] << 8));
 }
 
 static uint32_t r32(R *r)
 {
-    uint8_t b[4];
+    uint8_t b[4] = { 0 };
     r_bytes(r, b, 4);
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
            ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
@@ -89,7 +113,7 @@ static size_t deck_bytes(const GameState *g, int deck)
     return 4 + (size_t)g->board->num_cards[deck] * 4;
 }
 
-static void encode(const GameState *g, W *w)
+static void encode(const GameState *g, W *w, int redact)
 {
     const Board *b = g->board;
 
@@ -112,7 +136,7 @@ static void encode(const GameState *g, W *w)
     w8(w, g->rules.vacation_pot);
     w8(w, g->rules.doubles_jail_limit);
 
-    w32(w, g->rng);
+    w32(w, redact ? 0u : g->rng);
     w32(w, g->seq);
     w8(w, g->phase);
     w16(w, g->current);
@@ -143,7 +167,8 @@ static void encode(const GameState *g, W *w)
         int n = b->num_cards[d];
         w16(w, (uint16_t)n);
         w16(w, g->deck_pos[d]);
-        for (int i = 0; i < n; i++) w32(w, g->deck_order[d][i]);
+        for (int i = 0; i < n; i++)
+            w32(w, redact ? (uint32_t)i : g->deck_order[d][i]);
     }
 
     wi32(w, g->houses_left);
@@ -195,7 +220,7 @@ static void encode(const GameState *g, W *w)
 size_t snapshot_size(const GameState *g)
 {
     W w = { .buf = NULL, .cap = (size_t)-1 };
-    encode(g, &w);
+    encode(g, &w, 0);
     (void)deck_bytes;
     return w.n;
 }
@@ -205,10 +230,39 @@ MonoStatus snapshot_write(const GameState *g, uint8_t *buf, size_t cap,
 {
     if (!g || !buf) return MONO_EINVAL;
     W w = { .buf = buf, .cap = cap };
-    encode(g, &w);
+    encode(g, &w, 0);
     if (w.overflow) return MONO_ELIMIT;
     if (written) *written = w.n;
     return MONO_OK;
+}
+
+static MonoStatus encode_alloc(const GameState *g, uint8_t **out_buf,
+                               size_t *out_len, int redact)
+{
+    if (!g || !out_buf || !out_len) return MONO_EINVAL;
+    *out_buf = NULL;
+    *out_len = 0;
+    W w = { .buf = NULL, .cap = 0, .dynamic = 1 };
+    encode(g, &w, redact);
+    if (w.overflow || !w.buf) {
+        free(w.buf);
+        return MONO_ENOMEM;
+    }
+    *out_buf = w.buf;
+    *out_len = w.n;
+    return MONO_OK;
+}
+
+MonoStatus snapshot_encode_alloc(const GameState *g, uint8_t **out_buf,
+                                 size_t *out_len)
+{
+    return encode_alloc(g, out_buf, out_len, 0);
+}
+
+MonoStatus snapshot_encode_alloc_client(const GameState *g, uint8_t **out_buf,
+                                        size_t *out_len)
+{
+    return encode_alloc(g, out_buf, out_len, 1);
 }
 
 // --- decode -----------------------------------------------------------------
@@ -219,6 +273,7 @@ static void free_partial(GameState *g)
     free(g->players);
     free(g->own);
     free(g->auction_passed);
+    free(g->name_ht);
     free(g->deck_order[0]);
     free(g->deck_order[1]);
     for (uint16_t i = 0; i < g->num_trades; i++) {
@@ -290,10 +345,17 @@ GameState *snapshot_read(Board *board, const uint8_t *buf, size_t len,
         r_bytes(&r, g->auction_passed, np);
     }
     g->auction_bid = ri32(&r);
-    if (r.error) goto invalid_free;
+    if (r.error || g->auction_sq < 0 || g->auction_sq >= (int32_t)nsq)
+        goto invalid_free;
 
     g->card_deck = r8(&r);
     g->card_index = r16(&r);
+    if (r.error) goto invalid_free;
+    if (g->card_deck >= DECK_COUNT) goto invalid_free;
+    if (g->phase == PH_CARD &&
+        (board->num_cards[g->card_deck] <= 0 ||
+         g->card_index >= (uint16_t)board->num_cards[g->card_deck]))
+        goto invalid_free;
 
     g->debtor = r16(&r);
     g->creditor = r16(&r);
@@ -329,7 +391,7 @@ GameState *snapshot_read(Board *board, const uint8_t *buf, size_t len,
 
     g->next_trade_id = r32(&r);
     uint16_t nt = r16(&r);
-    if (r.error || nt > 64) goto invalid_free;
+    if (r.error) goto invalid_free;
     if (nt) {
         g->trades = calloc(nt, sizeof(OpenTrade));
         if (!g->trades) goto oom_free;
@@ -409,6 +471,8 @@ GameState *snapshot_read(Board *board, const uint8_t *buf, size_t len,
         if (g->trades[i].from >= np || g->trades[i].offer.to >= np)
             goto invalid_free;
     }
+
+    game_rebuild_caches(g);
 
     if (err) *err = MONO_OK;
     return g;

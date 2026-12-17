@@ -2,13 +2,21 @@
 // Supports offline vs bots, hosting dual TCP+WebSocket games, and joining via
 // room code, IP:port, or link with automatic reconnect token persistence.
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stdint.h>
 
 #if defined(PLATFORM_WEB)
 #include <emscripten/emscripten.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "raylib.h"
@@ -35,6 +43,7 @@ typedef struct {
     int                show_controls;
     int                show_log;
     int                confirm_bankrupt;
+    int                conn_lost;
     char               lan_ip[64];
     char               room_code[24];
     int                bot_seq;
@@ -64,6 +73,113 @@ static uint32_t app_rand(AppState *app)
     return x;
 }
 
+// --- reconnect token persistence (keyed by resolved join target) ------------
+
+static uint64_t token_key_hash(const char *target)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)target; *p; p++) {
+        h ^= (uint64_t)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void token_key_hex(const char *target, char out[17])
+{
+    snprintf(out, 17, "%016llx", (unsigned long long)token_key_hash(target));
+}
+
+#if defined(PLATFORM_WEB)
+static uint64_t token_store_load(const char *target)
+{
+    if (!target || !target[0]) return 0;
+    char key[32], hex[17], script[192];
+    token_key_hex(target, hex);
+    snprintf(key, sizeof key, "slopoly_tok_%s", hex);
+    snprintf(script, sizeof script,
+             "(()=>{try{return localStorage.getItem('%s')||''}catch(e){return ''}})()",
+             key);
+    const char *res = emscripten_run_script_string(script);
+    if (!res || !res[0]) return 0;
+    char buf[32];
+    mono_str_copy(buf, sizeof buf, res);
+    char *end = NULL;
+    unsigned long long v = strtoull(buf, &end, 10);
+    if (!end || end == buf || *end != '\0') return 0;
+    uint64_t tok = (uint64_t)v;
+    if (tok == 0 || tok == UINT64_MAX) return 0;
+    return tok;
+}
+
+static void token_store_save(const char *target, uint64_t token)
+{
+    if (!target || !target[0]) return;
+    char key[32], hex[17], script[192];
+    token_key_hex(target, hex);
+    snprintf(key, sizeof key, "slopoly_tok_%s", hex);
+    if (token)
+        snprintf(script, sizeof script,
+                 "try{localStorage.setItem('%s','%llu')}catch(e){}",
+                 key, (unsigned long long)token);
+    else
+        snprintf(script, sizeof script,
+                 "try{localStorage.removeItem('%s')}catch(e){}", key);
+    emscripten_run_script(script);
+}
+#else
+static void token_dir(char *out, size_t cap)
+{
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) home = getenv("TMPDIR");
+    if (home && home[0])
+        snprintf(out, cap, "%s/.slopoly_tokens", home);
+    else
+        mono_str_copy(out, cap, ".slopoly_tokens");
+}
+
+static void token_path(const char *target, char *dir, size_t dcap,
+                       char *path, size_t pcap)
+{
+    char hex[17];
+    token_key_hex(target, hex);
+    token_dir(dir, dcap);
+    snprintf(path, pcap, "%s/%s", dir, hex);
+}
+
+static uint64_t token_store_load(const char *target)
+{
+    if (!target || !target[0]) return 0;
+    char dir[512], path[560];
+    token_path(target, dir, sizeof dir, path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    unsigned long long v = 0;
+    int ok = fscanf(f, "%llu", &v);
+    fclose(f);
+    if (ok != 1) return 0;
+    uint64_t tok = (uint64_t)v;
+    if (tok == 0 || tok == UINT64_MAX) return 0;
+    return tok;
+}
+
+static void token_store_save(const char *target, uint64_t token)
+{
+    if (!target || !target[0]) return;
+    char dir[512], path[560];
+    token_path(target, dir, sizeof dir, path, sizeof path);
+    if (token == 0) {
+        unlink(path);
+        return;
+    }
+    mkdir(dir, 0700);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "%llu\n", (unsigned long long)token);
+    fclose(f);
+}
+#endif
+
 static void app_on_applied(void *ctx, const Action *a, const Event *events, int n)
 {
     AppState *app = ctx;
@@ -80,21 +196,34 @@ static void app_on_conn(void *ctx, SessionState st, const char *detail)
         mono_str_copy(app->menu.status_msg, sizeof app->menu.status_msg,
                       detail ? detail : "connection failed");
         app->menu.connecting = 0;
-        if (st == SS_LOST && app->screen != SCR_MAIN) {
-            uint64_t tok = session_reconnect_token(app->s);
-            if (tok) app->last_token = tok;
-            session_destroy(app->s);
-            app->s = NULL;
-            app->screen = SCR_MAIN;
-            mono_str_copy(app->menu.status_msg, sizeof app->menu.status_msg,
-                          "Disconnected. Click Connect to rejoin.");
-            app->menu.mode = 2;
+        if (st == SS_LOST) {
+            if (app->s) {
+                uint64_t tok = session_reconnect_token(app->s);
+                if (tok) {
+                    app->last_token = tok;
+                    if (app->last_target[0])
+                        token_store_save(app->last_target, tok);
+                }
+            }
+            if (app->screen != SCR_MAIN) {
+                // Never destroy the session inside a session callback: the
+                // caller may still be in session_tick. Screens close it after
+                // session_tick returns.
+                app->conn_lost = 1;
+                mono_str_copy(app->menu.status_msg, sizeof app->menu.status_msg,
+                              "Disconnected. Click Connect to rejoin.");
+                app->menu.mode = 2;
+            }
         }
     } else if (st == SS_ACTIVE) {
         app->menu.connecting = 0;
         app->menu.status_msg[0] = '\0';
         uint64_t tok = session_reconnect_token(app->s);
-        if (tok) app->last_token = tok;
+        if (tok) {
+            app->last_token = tok;
+            if (app->last_target[0])
+                token_store_save(app->last_target, tok);
+        }
     }
 }
 
@@ -102,7 +231,11 @@ static void close_session(AppState *app)
 {
     if (app->s) {
         uint64_t tok = session_reconnect_token(app->s);
-        if (tok) app->last_token = tok;
+        if (tok) {
+            app->last_token = tok;
+            if (app->last_target[0])
+                token_store_save(app->last_target, tok);
+        }
         session_destroy(app->s);
         app->s = NULL;
     }
@@ -113,6 +246,7 @@ static void close_session(AppState *app)
     app->bot_pending = 0;
     app->confirm_bankrupt = 0;
     app->show_log = 0;
+    app->conn_lost = 0;
 }
 
 static GameRules rules_from_menu(const RendererMenuState *m)
@@ -224,6 +358,7 @@ static void start_host(AppState *app)
                  "host failed: %s", mono_status_str(serr));
         return;
     }
+    session_set_max_players(app->s, app->menu.max_players);
 
     Action join = { .type = ACT_JOIN };
     mono_str_copy(join.u.name, sizeof join.u.name,
@@ -242,11 +377,10 @@ static void start_host(AppState *app)
 
 static void start_join(AppState *app)
 {
+    close_session(app);
     uint64_t prev_tok = app->last_token;
     char prev_target[256];
     mono_str_copy(prev_target, sizeof prev_target, app->last_target);
-
-    close_session(app);
     char target[256];
     const char *raw = app->menu.join_str[0] ? app->menu.join_str : "127.0.0.1:7777";
     if (strncmp(raw, "ws://", 5) == 0 || strncmp(raw, "wss://", 6) == 0) {
@@ -276,10 +410,11 @@ static void start_join(AppState *app)
         return;
     }
     session_client_set_name(app->s, app->menu.name[0] ? app->menu.name : "Guest");
-    if (prev_tok != 0 && strcmp(prev_target, target) == 0)
-        session_client_set_resume_token(app->s, prev_tok);
-    else
-        app->last_token = 0;
+    uint64_t tok = (prev_tok != 0 && strcmp(prev_target, target) == 0)
+                 ? prev_tok : token_store_load(target);
+    if (tok != 0)
+        session_client_set_resume_token(app->s, tok);
+    app->last_token = tok;
     mono_str_copy(app->last_target, sizeof app->last_target, target);
     app->menu.connecting = 1;
     snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
@@ -388,6 +523,12 @@ static void step_lobby_screen(AppState *app)
     Session *s = app->s;
     if (!s) { app->screen = SCR_MAIN; return; }
     session_tick(s, 0);
+    if (app->conn_lost || app->s != s) {
+        close_session(app);
+        app->screen = SCR_MAIN;
+        renderer_set_bg_pattern(app->r, 0);
+        return;
+    }
     if (IsKeyPressed(KEY_G)) renderer_cycle_bg_pattern(app->r);
 
     const GameState *g = session_game(s);
@@ -425,11 +566,18 @@ static void step_game_screen(AppState *app)
     if (!s) { app->screen = SCR_MAIN; return; }
 
     session_tick(s, 0);
+    if (app->conn_lost || app->s != s) {
+        close_session(app);
+        app->screen = SCR_MAIN;
+        renderer_set_bg_pattern(r, 0);
+        return;
+    }
     const Board *board = session_board(s);
     if (!board) board = app->board;
 
     const GameState *g = session_game(s);
     uint16_t my_seat = session_seat(s);
+    renderer_set_local_seat(r, my_seat);
     int alive = (g && my_seat < g->num_players && !g->players[my_seat].bankrupt);
     int menu_open = (app->draft.view != TRADE_VIEW_CLOSED);
     int game_over = (g && g->phase == PH_GAME_OVER);
@@ -771,6 +919,8 @@ static AppState app = {
         .vacation_pot = 0,
         .board_sel = 0,
         .board_count = 1,
+        .max_players = 8,
+        .max_players_text = "8",
     },
 };
 

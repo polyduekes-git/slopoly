@@ -211,6 +211,10 @@ void ws_parser_init(WsParser *p)
 void ws_parser_free(WsParser *p)
 {
     if (!p) return;
+    if (p->mem_used && p->msg_cap) {
+        if (*p->mem_used > p->msg_cap) *p->mem_used -= p->msg_cap;
+        else *p->mem_used = 0;
+    }
     free(p->msg);
     p->msg = NULL;
     p->msg_len = p->msg_cap = 0;
@@ -223,9 +227,14 @@ static int ws_append(WsParser *p, const uint8_t *data, size_t n)
         size_t cap = p->msg_cap ? p->msg_cap : 1024;
         while (cap < p->msg_len + n) cap *= 2;
         if (cap > WS_MAX_MESSAGE) cap = WS_MAX_MESSAGE;
+        size_t delta = cap > p->msg_cap ? cap - p->msg_cap : 0;
+        if (p->mem_used &&
+            (delta > p->mem_limit || *p->mem_used > p->mem_limit - delta))
+            return -1;
         uint8_t *m = realloc(p->msg, cap);
         if (!m) return -1;
         p->msg = m;
+        if (p->mem_used) *p->mem_used += delta;
         p->msg_cap = cap;
     }
     memcpy(p->msg + p->msg_len, data, n);
@@ -233,10 +242,11 @@ static int ws_append(WsParser *p, const uint8_t *data, size_t n)
     return 0;
 }
 
-static void deliver(uint8_t opcode, const uint8_t *data, size_t len,
-                    ws_msg_cb cb, void *ctx)
+static int deliver(uint8_t opcode, const uint8_t *data, size_t len,
+                   ws_msg_cb cb, void *ctx)
 {
-    if (cb) cb(ctx, opcode, data, len);
+    if (!cb) return 1;
+    return cb(ctx, opcode, data, len);
 }
 
 int ws_parser_feed(WsParser *p, const uint8_t *buf, size_t len,
@@ -340,20 +350,23 @@ int ws_parser_feed(WsParser *p, const uint8_t *buf, size_t len,
 
             // complete frame
             if (is_ctl) {
-                deliver(p->opcode, p->ctl, p->ctl_len, cb, ctx);
+                int cont = deliver(p->opcode, p->ctl, p->ctl_len, cb, ctx);
                 p->ctl_len = 0;
+                if (!cont) return (int)off;
             } else if (p->opcode == WS_OPCODE_CONT) {
                 if (!p->in_fragment) { p->error = 1; return -1; }
                 if (p->fin) {
-                    deliver(p->msg_opcode, p->msg, p->msg_len, cb, ctx);
+                    int cont = deliver(p->msg_opcode, p->msg, p->msg_len, cb, ctx);
                     p->msg_len = 0;
                     p->in_fragment = 0;
+                    if (!cont) return (int)off;
                 }
             } else if (p->opcode == WS_OPCODE_TEXT || p->opcode == WS_OPCODE_BINARY) {
                 if (p->in_fragment) { p->error = 1; return -1; }
                 if (p->fin) {
-                    deliver(p->opcode, p->msg, p->msg_len, cb, ctx);
+                    int cont = deliver(p->opcode, p->msg, p->msg_len, cb, ctx);
                     p->msg_len = 0;
+                    if (!cont) return (int)off;
                 } else {
                     p->in_fragment = 1;
                     p->msg_opcode = p->opcode;

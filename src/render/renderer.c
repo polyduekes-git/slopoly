@@ -102,9 +102,10 @@ struct Renderer {
 
     // board & deed RT caches
     int      board_cache_valid;
-    uint32_t board_cache_seq;
     int      board_cache_inspect;
     int      board_cache_w, board_cache_h;
+    Ownership *board_cache_own;
+    int      board_cache_nsq;
     int      deed_cache_sq;
     uint32_t deed_cache_seq;
 
@@ -151,6 +152,12 @@ struct Renderer {
     Rectangle trade_rect;
     Rectangle confirm_rect;
     Rectangle controls_rect;
+
+    // reusable scratch buffers (avoid O(P^2) / O(rows*S) scans)
+    int *tok_scratch;       // 4 * tok_cap ints
+    int  tok_cap;
+    int *trade_sq_cache;
+    int  trade_sq_cap;
 };
 
 static Renderer *g_web_renderer = NULL;
@@ -446,6 +453,9 @@ void renderer_destroy(Renderer *r)
     if (r->custom_font) UnloadFont(r->font);
     if (r->custom_font_small) UnloadFont(r->fontSmall);
     if (r->custom_font_title) UnloadFont(r->fontTitle);
+    free(r->tok_scratch);
+    free(r->trade_sq_cache);
+    free(r->board_cache_own);
     CloseWindow();
     free(r);
 }
@@ -678,6 +688,37 @@ static void draw_house_rules_panel(Renderer *r, RendererMenuState *m,
     float colW = (pw - 56.0f) * 0.5f;
     float y = py + 24.0f;
 
+    if (m->mode == 1) {
+        draw_text_crisp(r->fontSmall, "Lobby Cap",
+                        (Vector2){ px + 24.0f, y + 7.0f }, 17.0f, LIGHTGRAY);
+        Rectangle capRc = { px + pw - 24.0f - 102.0f, y, 102.0f, 34.0f };
+        int cap = m->max_players;
+        if (cap < 2) cap = 2;
+        m->max_players = cap;
+        draw_input_field(r, capRc, "", m->max_players_text,
+                         m->max_players_focus, "8");
+        web_register_field(r, capRc, m->max_players_text,
+                           sizeof m->max_players_text, 1, 0);
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+            CheckCollisionPointRec(GetMousePosition(), capRc)) {
+            m->max_players_focus = 1;
+            m->start_cash_focus = 0;
+            m->focus = -1;
+        }
+        if (m->max_players_focus) {
+            text_edit_digits(m->max_players_text, sizeof m->max_players_text);
+            if (m->max_players_text[0]) {
+                int v = atoi(m->max_players_text);
+                if (v < 2) v = 2;
+                m->max_players = v;
+            }
+        } else {
+            snprintf(m->max_players_text, sizeof m->max_players_text, "%d",
+                     m->max_players);
+        }
+        y += 40.0f;
+    }
+
     draw_text_crisp(r->fontSmall, "Start Cash",
                     (Vector2){ px + 24.0f, y + 7.0f }, 17.0f, LIGHTGRAY);
     Rectangle sliderRc = { px + 118.0f, y + 4.0f, pw - 48.0f - 208.0f, 26.0f };
@@ -695,6 +736,7 @@ static void draw_house_rules_panel(Renderer *r, RendererMenuState *m,
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
         CheckCollisionPointRec(GetMousePosition(), entryRc)) {
         m->start_cash_focus = 1;
+        m->max_players_focus = 0;
         m->focus = -1;
     }
     if (m->start_cash_focus) {
@@ -814,6 +856,7 @@ int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
         if (draw_button_sz(r, tabRc, modes[i], 17.0f, bg, bd, !m->connecting)) {
             m->mode = i;
             m->status_msg[0] = '\0';
+            m->max_players_focus = 0;
         }
     }
 
@@ -824,6 +867,7 @@ int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
         CheckCollisionPointRec(GetMousePosition(), nameRc)) {
         m->focus = 0;
         m->start_cash_focus = 0;
+        m->max_players_focus = 0;
     }
 
     int trigger = 0;
@@ -847,6 +891,7 @@ int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
             CheckCollisionPointRec(GetMousePosition(), portRc)) {
             m->focus = 1;
             m->start_cash_focus = 0;
+            m->max_players_focus = 0;
         }
         draw_house_rules_panel(r, m, px, py + 216.0f, pw);
     } else {
@@ -858,6 +903,7 @@ int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
             CheckCollisionPointRec(GetMousePosition(), joinRc)) {
             m->focus = 1;
             m->start_cash_focus = 0;
+            m->max_players_focus = 0;
         }
         draw_text_crisp(r->fontSmall,
                         "Accepts room code (XXXXX-XXXXX), IP:port, or link.",
@@ -870,11 +916,12 @@ int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
     if (IsKeyPressed(KEY_TAB) && m->mode != 0) {
         m->focus = (m->focus == 0) ? 1 : 0;
         m->start_cash_focus = 0;
+        m->max_players_focus = 0;
     }
     if (!m->connecting) {
         if (m->focus == 0) text_edit_buf(m->name, sizeof m->name, 1);
-        else if (m->mode == 1) text_edit_buf(m->port_str, sizeof m->port_str, 0);
-        else if (m->mode == 2) text_edit_buf(m->join_str, sizeof m->join_str, 0);
+        else if (m->focus == 1 && m->mode == 1) text_edit_buf(m->port_str, sizeof m->port_str, 0);
+        else if (m->focus == 1 && m->mode == 2) text_edit_buf(m->join_str, sizeof m->join_str, 0);
     }
 
     if (m->status_msg[0]) {
@@ -1306,14 +1353,39 @@ static Rect square_rect(const Board *b, int sq, float inset)
 
 int renderer_square_at(const Board *b, float x, float y)
 {
-    if (!b) return -1;
+    if (!b || b->num_squares < 4) return -1;
     const float inset = 12.0f;
-    for (int sq = 0; sq < b->num_squares; sq++) {
-        Rect rc = square_rect(b, sq, inset);
-        if (x >= rc.x && x <= rc.x + rc.w && y >= rc.y && y <= rc.y + rc.h)
-            return sq;
+    float W = (float)GetScreenWidth() - inset * 2.0f;
+    float H = (float)GetScreenHeight() - inset * 2.0f;
+    if (x < inset || x > inset + W || y < inset || y > inset + H) return -1;
+
+    int n = b->num_squares;
+    int per_side = (n + 3) / 4;
+    if (per_side < 2) per_side = 2;
+    float cw, ch;
+    board_metrics(&cw, &ch);
+    float sw = (W - 2.0f * cw) / (float)(per_side - 1);
+    float sh = (H - 2.0f * ch) / (float)(per_side - 1);
+
+    int cand = -1;
+    if (y >= inset + H - ch) {
+        if (x >= inset + W - cw) cand = 0;
+        else if (x < inset + cw) cand = per_side;
+        else cand = 1 + (int)((inset + W - cw - x) / sw);
+    } else if (x <= inset + cw) {
+        if (y <= inset + ch) cand = 2 * per_side;
+        else cand = per_side + 1 + (int)((inset + H - ch - y) / sh);
+    } else if (y <= inset + ch) {
+        if (x >= inset + W - cw) cand = 3 * per_side;
+        else cand = 2 * per_side + 1 + (int)((x - (inset + cw)) / sw);
+    } else if (x >= inset + W - cw) {
+        cand = 3 * per_side + 1 + (int)((y - (inset + ch)) / sh);
     }
-    return -1;
+
+    if (cand < 0 || cand >= n) return -1;
+    Rect rc = square_rect(b, cand, inset);
+    return (x >= rc.x && x <= rc.x + rc.w && y >= rc.y && y <= rc.y + rc.h)
+           ? cand : -1;
 }
 
 int renderer_deed_hit(const Renderer *r, float x, float y)
@@ -1413,7 +1485,11 @@ void renderer_draw_board(Renderer *r, const GameState *g, const Board *b,
     int W = GetScreenWidth();
     int H = GetScreenHeight();
 
-    if (!r->board_cache_valid || g->seq != r->board_cache_seq ||
+    int nsq = b->num_squares;
+    int own_changed = (nsq != r->board_cache_nsq || !r->board_cache_own ||
+                       memcmp(g->own, r->board_cache_own,
+                              (size_t)nsq * sizeof(Ownership)) != 0);
+    if (!r->board_cache_valid || own_changed ||
         inspect_sq != r->board_cache_inspect ||
         W != r->board_cache_w || H != r->board_cache_h) {
         if (W != r->board_cache_w || H != r->board_cache_h) {
@@ -1475,28 +1551,87 @@ void renderer_draw_board(Renderer *r, const GameState *g, const Board *b,
         EndTextureMode();
         BeginTextureMode(r->post);
         r->board_cache_valid = 1;
-        r->board_cache_seq = g->seq;
         r->board_cache_inspect = inspect_sq;
         r->board_cache_w = W;
         r->board_cache_h = H;
+        if (nsq != r->board_cache_nsq) {
+            Ownership *no = realloc(r->board_cache_own,
+                                    (size_t)nsq * sizeof *no);
+            if (no) {
+                r->board_cache_own = no;
+                r->board_cache_nsq = nsq;
+            }
+        }
+        if (r->board_cache_own && r->board_cache_nsq == nsq)
+            memcpy(r->board_cache_own, g->own, (size_t)nsq * sizeof(Ownership));
     }
 
     Rectangle bSrc = { 0, 0, (float)r->boardRt.texture.width, -(float)r->boardRt.texture.height };
     Rectangle bDst = { 0, 0, (float)W, (float)H };
     DrawTexturePro(r->boardRt.texture, bSrc, bDst, (Vector2){ 0, 0 }, 0.0f, WHITE);
 
+    if (nsq > r->tok_cap) {
+        int *np = realloc(r->tok_scratch, (size_t)nsq * 4 * sizeof *np);
+        if (np) {
+            r->tok_scratch = np;
+            r->tok_cap = nsq;
+        }
+    }
+    int *tok_total = NULL, *tok_seen = NULL, *tok_bits = NULL, *tok_drawn = NULL;
+    int use_buckets = 0;
+    if (r->tok_scratch) {
+        use_buckets = 1;
+        tok_total = r->tok_scratch;
+        tok_seen = tok_total + nsq;
+        tok_bits = tok_seen + nsq;
+        tok_drawn = tok_bits + nsq;
+        memset(tok_total, 0, (size_t)nsq * 4 * sizeof *tok_total);
+        for (uint16_t seat = 0; seat < g->num_players; seat++) {
+            const Player *p = &g->players[seat];
+            if (!p->used || p->bankrupt) continue;
+            int pos = (int)p->pos;
+            if (pos >= nsq) continue;
+            tok_total[pos]++;
+            if (seat == g->current) tok_bits[pos] |= 1;
+            else if (seat == r->local_seat) tok_bits[pos] |= 2;
+        }
+    }
+
     for (uint16_t seat = 0; seat < g->num_players; seat++) {
         const Player *p = &g->players[seat];
         if (!p->used || p->bankrupt) continue;
 
-        int idx = 0, count = 0;
-        for (uint16_t o2 = 0; o2 < g->num_players; o2++) {
-            const Player *q = &g->players[o2];
-            if (!q->used || q->bankrupt || q->pos != p->pos) continue;
-            if (o2 < seat) idx++;
-            count++;
+        int pos = (int)p->pos;
+        int idx = 0, count = 0, bits = 0, prio = 0;
+        if (use_buckets && pos < nsq) {
+            idx = tok_seen[pos]++;
+            count = tok_total[pos];
+            bits = tok_bits[pos];
+            prio = ((bits & 1) ? 1 : 0) + ((bits & 2) ? 1 : 0);
+        } else {
+            for (uint16_t o2 = 0; o2 < g->num_players; o2++) {
+                const Player *q = &g->players[o2];
+                if (!q->used || q->bankrupt || q->pos != p->pos) continue;
+                if (o2 < seat) idx++;
+                count++;
+            }
         }
-        float slot_off = ((float)idx - (float)(count - 1) * 0.5f) * 18.0f;
+
+        int has_extra = use_buckets && pos < nsq && count > 5;
+        int limit = has_extra ? (5 - prio) : count;
+        int is_prio = (seat == g->current || seat == r->local_seat);
+        if (has_extra && idx >= limit && !is_prio) {
+            if (seat < TOKEN_ANIM_CAP && !r->token_anim[seat].active)
+                r->token_sq[seat] = pos;
+            continue;
+        }
+
+        int vis_idx;
+        if (!has_extra || idx < limit) vis_idx = idx;
+        else if (seat == g->current) vis_idx = limit;
+        else vis_idx = limit + ((bits & 1) ? 1 : 0);
+        int vis_count = has_extra ? 5 : count;
+        float slot_off = ((float)vis_idx - (float)(vis_count - 1) * 0.5f) * 18.0f;
 
         Rect rc_rest = square_rect(b, (int)p->pos, inset);
         float gx = rc_rest.x + rc_rest.w * 0.5f + slot_off;
@@ -1553,6 +1688,7 @@ void renderer_draw_board(Renderer *r, const GameState *g, const Board *b,
         } else if (seat < TOKEN_ANIM_CAP) {
             r->token_sq[seat] = (int)p->pos;
         }
+        if (use_buckets && pos < nsq) tok_drawn[pos]++;
 
         Color tc = TOKEN_COLORS[p->token % 16];
         float sh_r = clampf(10.5f - hop_z * 0.08f, 6.5f, 10.5f);
@@ -1569,23 +1705,62 @@ void renderer_draw_board(Renderer *r, const GameState *g, const Board *b,
                             (Vector2){ gx - 4, ty - 9 }, 16.0f, WHITE);
         }
     }
+
+    if (use_buckets) {
+        for (int pos = 0; pos < nsq; pos++) {
+            int hidden = tok_total[pos] - tok_drawn[pos];
+            if (hidden <= 0) continue;
+            Rect rc = square_rect(b, pos, inset);
+            draw_text_crisp(r->fontSmall, TextFormat("+%d", hidden),
+                            (Vector2){ rc.x + rc.w * 0.5f - 8.0f,
+                                       rc.y + rc.h * 0.5f + 12.0f },
+                            13.0f, GOLD);
+        }
+    }
 }
 
 void renderer_draw_players(Renderer *r, const GameState *g, uint16_t my_seat)
 {
+    if (!r || !g || g->num_players == 0) return;
     float ix, iy, iw, ih;
     board_inner_area(&ix, &iy, &iw, &ih);
     float right = ix + iw - 10.0f;
     float y = iy + 42.0f;
-    for (uint16_t seat = 0; seat < g->num_players; seat++) {
+    float max_y = iy + ih - 54.0f;
+    int max_rows = (int)((max_y - y) / 28.0f);
+    if (max_rows < 1) max_rows = 1;
+
+    uint16_t shown[64];
+    int n_shown = 0;
+    int cap = max_rows < 64 ? max_rows : 64;
+
+    if ((int)g->num_players <= cap) {
+        for (uint16_t s = 0; s < g->num_players; s++)
+            if (g->players[s].used) shown[n_shown++] = s;
+    } else {
+        if (my_seat < g->num_players && g->players[my_seat].used)
+            shown[n_shown++] = my_seat;
+        if (g->current < g->num_players && g->current != my_seat &&
+            g->players[g->current].used && n_shown < cap)
+            shown[n_shown++] = g->current;
+        uint16_t start = (g->current < g->num_players) ? g->current : 0;
+        for (uint16_t k = 0; k < g->num_players && n_shown < cap - 1; k++) {
+            uint16_t s = (uint16_t)((start + k) % g->num_players);
+            if (!g->players[s].used || s == my_seat || s == g->current) continue;
+            shown[n_shown++] = s;
+        }
+    }
+
+    int active_cnt = (g->phase == PH_DEBT && g->debt_each)
+                   ? game_active_count(g) : 0;
+    for (int i = 0; i < n_shown && y + 24.0f <= max_y; i++) {
+        uint16_t seat = shown[i];
         const Player *p = &g->players[seat];
-        if (!p->used) continue;
         Color tc = TOKEN_COLORS[p->token % 16];
         int32_t shown_cash = p->cash;
         if (g->phase == PH_DEBT && g->debtor == seat) {
             int32_t debt = g->debt_each
-                ? g->debt_value * (game_active_count(g) > 1
-                                   ? game_active_count(g) - 1 : 0)
+                ? g->debt_value * (active_cnt > 1 ? active_cnt - 1 : 0)
                 : g->debt;
             shown_cash -= debt;
         }
@@ -1609,6 +1784,13 @@ void renderer_draw_players(Renderer *r, const GameState *g, uint16_t my_seat)
         if (seat == my_seat) text_col = tc;
         draw_text_crisp(r->font, line, (Vector2){ tx, y }, 22.0f, text_col);
         y += 28.0f;
+    }
+
+    if ((int)g->num_players > n_shown && y + 20.0f <= max_y) {
+        const char *more = TextFormat("... +%u more",
+                                      (unsigned)(g->num_players - (uint16_t)n_shown));
+        float tw = MeasureTextEx(r->fontSmall, more, 17.0f, 1.0f).x;
+        draw_text_crisp(r->fontSmall, more, (Vector2){ right - tw, y }, 17.0f, GRAY);
     }
 }
 
@@ -1671,14 +1853,28 @@ static void draw_text_fit(Renderer *r, const char *text, Vector2 pos,
     Font f = pick_font(r, size);
     char buf[160];
     mono_str_copy(buf, sizeof buf, text);
-    while (size > 13.0f && MeasureTextEx(f, buf, size, 1.0f).x > maxw) {
-        size -= 1.0f;
+    size_t len = strlen(buf);
+    float w = MeasureTextEx(f, buf, size, 1.0f).x;
+    if (w > maxw && w > 0.0f && size > 13.0f) {
+        size = clampf(floorf(size * (maxw / w)), 13.0f, size);
         f = pick_font(r, size);
+        while (size > 13.0f && MeasureTextEx(f, buf, size, 1.0f).x > maxw) {
+            size -= 1.0f;
+            f = pick_font(r, size);
+        }
     }
-    while (buf[0] && MeasureTextEx(f, buf, size, 1.0f).x > maxw) {
-        size_t len = strlen(buf);
-        if (len == 0) break;
-        buf[len - 1] = '\0';
+    if (len > 0 && MeasureTextEx(f, buf, size, 1.0f).x > maxw) {
+        size_t lo = 0, hi = len;
+        while (lo < hi) {
+            size_t mid = (lo + hi + 1) / 2;
+            char saved = buf[mid];
+            buf[mid] = '\0';
+            float mw = MeasureTextEx(f, buf, size, 1.0f).x;
+            buf[mid] = saved;
+            if (mw <= maxw) lo = mid;
+            else hi = mid - 1;
+        }
+        buf[lo] = '\0';
     }
     draw_text_crisp(f, buf, pos, size, col);
 }
@@ -1774,8 +1970,7 @@ static int trade_owned_count(const GameState *g, uint16_t seat)
 {
     int n = 0;
     for (int sq = 0; sq < g->board->num_squares; sq++)
-        if (g->own[sq].owner == seat + 1 && g->own[sq].houses == 0
-            && sq_is_ownable(g->board, sq))
+        if (g->own[sq].owner == seat + 1 && game_can_trade_property(g, sq))
             n++;
     return n;
 }
@@ -1783,8 +1978,7 @@ static int trade_owned_count(const GameState *g, uint16_t seat)
 static int trade_owned_nth(const GameState *g, uint16_t seat, int idx)
 {
     for (int sq = 0; sq < g->board->num_squares; sq++) {
-        if (g->own[sq].owner != seat + 1 || g->own[sq].houses != 0
-            || !sq_is_ownable(g->board, sq))
+        if (g->own[sq].owner != seat + 1 || !game_can_trade_property(g, sq))
             continue;
         if (idx-- == 0) return sq;
     }
@@ -1795,7 +1989,27 @@ static void draw_trade_props(Renderer *r, const GameState *g, uint16_t owner_sea
                              int *picks, int *count, int *page,
                              Rectangle area, Color accent)
 {
-    int total = trade_owned_count(g, owner_seat);
+    int nsq = g->board->num_squares;
+    int use_cache = 0;
+    if (nsq > r->trade_sq_cap || !r->trade_sq_cache) {
+        int *arr = realloc(r->trade_sq_cache, (size_t)nsq * sizeof *arr);
+        if (arr) {
+            r->trade_sq_cache = arr;
+            r->trade_sq_cap = nsq;
+        }
+    }
+    if (r->trade_sq_cache && r->trade_sq_cap >= nsq) use_cache = 1;
+
+    int total = 0;
+    if (use_cache) {
+        for (int sq = 0; sq < nsq; sq++) {
+            if (g->own[sq].owner == owner_seat + 1 &&
+                game_can_trade_property(g, sq))
+                r->trade_sq_cache[total++] = sq;
+        }
+    } else {
+        total = trade_owned_count(g, owner_seat);
+    }
     const int rowH = 26;
     int rows = (int)((area.height - 34.0f) / rowH);
     if (rows < 1) rows = 1;
@@ -1816,7 +2030,8 @@ static void draw_trade_props(Renderer *r, const GameState *g, uint16_t owner_sea
     for (int i = 0; i < rows; i++) {
         int idx = *page * rows + i;
         if (idx >= total) break;
-        int sq = trade_owned_nth(g, owner_seat, idx);
+        int sq = use_cache ? r->trade_sq_cache[idx]
+                           : trade_owned_nth(g, owner_seat, idx);
         if (sq < 0) break;
         Rectangle row = { area.x + 6, y, area.width - 12, (float)rowH - 2 };
         int sel = trade_pick_has(picks, *count, sq);
@@ -2017,6 +2232,23 @@ static int trade_view_pick(Renderer *r, const GameState *g, uint16_t my_seat,
 {
     draw_text_crisp(r->font, "Choose a player to trade with",
                     (Vector2){ body.x, body.y }, 22.0f, SKYBLUE);
+    uint16_t stack_cnt[256];
+    uint16_t *cnt = NULL;
+    if (g->num_players <= 256) {
+        cnt = stack_cnt;
+        memset(cnt, 0, (size_t)g->num_players * sizeof *cnt);
+    } else {
+        cnt = calloc(g->num_players, sizeof *cnt);
+    }
+    if (cnt) {
+        for (int sq = 0; sq < g->board->num_squares; sq++) {
+            uint16_t owner = g->own[sq].owner;
+            if (owner == OWNER_NONE || !game_can_trade_property(g, sq))
+                continue;
+            uint16_t seat_i = (uint16_t)(owner - 1);
+            if (seat_i < g->num_players) cnt[seat_i]++;
+        }
+    }
     float y = body.y + 36.0f;
     for (uint16_t s = 0; s < g->num_players && y + 46.0f <= body.y + body.height - 52; s++) {
         if (s == my_seat || !g->players[s].used || g->players[s].bankrupt) continue;
@@ -2030,13 +2262,15 @@ static int trade_view_pick(Renderer *r, const GameState *g, uint16_t my_seat,
         DrawCircle((int)(row.x + 16.0f), (int)(row.y + 20.0f), 7.5f, accent);
         draw_text_crisp(r->font, g->players[s].name,
                         (Vector2){ row.x + 32.0f, row.y + 8.0f }, 22.0f, WHITE);
+        int prop_cnt = cnt ? (int)cnt[s] : trade_owned_count(g, s);
         draw_text_crisp(r->fontSmall,
                         TextFormat("$%d   %d properties", g->players[s].cash,
-                                   trade_owned_count(g, s)),
+                                   prop_cnt),
                         (Vector2){ row.x + row.width - 230.0f, row.y + 10.0f },
                         18.0f, LIGHTGRAY);
         y += 46.0f;
     }
+    if (cnt && cnt != stack_cnt) free(cnt);
     float fy = body.y + body.height - 40.0f;
     if (draw_button(r, (Rectangle){ body.x, fy, 120.0f, 38.0f }, "Back",
                     (Color){ 60, 60, 72, 255 }, LIGHTGRAY, 1)) {

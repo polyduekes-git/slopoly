@@ -39,4 +39,7 @@ void net_server_send(NetServer *s, uint32_t conn, const void *data, size_t len);
 // close handshake) and drops the connection.
 void net_server_kick(NetServer *s, uint32_t conn);
 
+// 1 if the connection exists and still has queued/unflushed output.
+int net_server_conn_out_pending(NetServer *s, uint32_t conn);
+
 #endif

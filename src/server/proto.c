@@ -65,14 +65,14 @@ static uint8_t r8(R *r) { uint8_t v = 0; r_bytes(r, &v, 1); return v; }
 
 static uint16_t r16(R *r)
 {
-    uint8_t b[2];
+    uint8_t b[2] = { 0 };
     r_bytes(r, b, 2);
     return (uint16_t)(b[0] | (b[1] << 8));
 }
 
 static uint32_t r32(R *r)
 {
-    uint8_t b[4];
+    uint8_t b[4] = { 0 };
     r_bytes(r, b, 4);
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
            ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
@@ -80,7 +80,7 @@ static uint32_t r32(R *r)
 
 static uint64_t r64(R *r)
 {
-    uint8_t b[8];
+    uint8_t b[8] = { 0 };
     r_bytes(r, b, 8);
     uint64_t v = 0;
     for (int i = 7; i >= 0; i--) v = (v << 8) | b[i];
@@ -98,7 +98,7 @@ static int action_has_name(uint8_t type)
 
 size_t proto_action_size(const Action *a)
 {
-    size_t n = 1 + 2 + 4;
+    size_t n = 1 + 2 + 4 + 4;
     if (action_has_name(a->type)) {
         size_t len = strnlen(a->u.name, MONO_NAME_LEN - 1);
         n += 1 + len;
@@ -113,7 +113,8 @@ MonoStatus proto_action_encode(const Action *a, uint8_t *buf, size_t cap,
                                size_t *written)
 {
     W w = { buf, cap, 0 };
-    if (!w8(&w, a->type) || !w16(&w, a->player) || !wi32(&w, a->a))
+    if (!w8(&w, a->type) || !w16(&w, a->player) || !wi32(&w, a->a) ||
+        !w32(&w, a->outcome))
         return MONO_ELIMIT;
 
     if (action_has_name(a->type)) {
@@ -144,6 +145,7 @@ MonoStatus proto_action_decode(const uint8_t *buf, size_t len, Action *out,
     out->type = r8(&r);
     out->player = r16(&r);
     out->a = ri32(&r);
+    out->outcome = r32(&r);
     if (r.bad || out->type >= ACT_COUNT) return MONO_EINVAL;
 
     if (action_has_name(out->type)) {

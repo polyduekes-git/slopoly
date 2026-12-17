@@ -9,6 +9,7 @@
 
 #if !defined(PLATFORM_WEB)
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -32,6 +33,8 @@ typedef struct {
     uint32_t conn;
     uint16_t seat;       // SEAT_NONE until HELLO + join
     uint64_t token;      // reconnect token
+    uint64_t last_resync_ms;
+    int      slot;       // index in Session.hconns
 } HostConn;
 
 struct Session {
@@ -41,6 +44,7 @@ struct Session {
     Board        *board;     // owned by the session on clients; referenced
                              // on host/offline (caller-supplied)
     int           owns_board;
+    Board        *pending_board;   // staged resync board until snapshot arrives
     SessionHooks  hooks;
     uint16_t      seat;
     uint64_t      reconnect_token;   // client: token from WELCOME
@@ -48,6 +52,7 @@ struct Session {
 
     // host
     NetServer    *server;
+    int           max_players;       // host lobby seat cap (default 8)
     HostConn     *hconns;
     int           n_hconns, cap_hconns;
     char         *board_text;        // serialized board for joins
@@ -56,6 +61,22 @@ struct Session {
     uint64_t     *seat_tokens;       // per-seat reconnect tokens (0 = none)
     uint8_t      *turn_timeouts;     // per-seat missed-turn penalty count
     int           cap_seat_meta;
+
+    // cached host wire packets
+    uint8_t      *board_pkt;
+    size_t        board_pkt_len;
+    uint8_t      *snap_pkt;
+    size_t        snap_pkt_len;
+    uint32_t      snap_seq;
+    int           snap_valid;
+
+    // O(1) host lookups: conn id -> hconns slot+1, token -> seat+1
+    uint32_t     *hconn_ht_k;
+    uint32_t     *hconn_ht_v;
+    size_t        hconn_ht_cap, hconn_ht_used;
+    uint64_t     *tok_ht_k;
+    uint32_t     *tok_ht_v;
+    size_t        tok_ht_cap, tok_ht_used;
 
     // turn & auction timers (host/offline authoritative, client cached)
     int           timer_active;
@@ -69,6 +90,9 @@ struct Session {
     uint32_t      timer_seq;
     uint64_t      bid_deadline_ms;
     uint64_t      next_timer_bcast_ms;
+    int           last_timer_valid;
+    int           last_timer_count;
+    int32_t       last_timer_tr, last_timer_tl, last_timer_br;
     int32_t       net_turn_rem_ms;
     int32_t       net_turn_limit_ms;
     int32_t       net_bid_rem_ms;
@@ -92,6 +116,118 @@ struct Session {
 // reconnect-token & timeout bookkeeping (host side)
 
 #if !defined(PLATFORM_WEB)
+static size_t u32_hash(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x85ebca6bu;
+    x ^= x >> 13;
+    return (size_t)x;
+}
+
+static size_t u64_hash(uint64_t x)
+{
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+static int tok_ht_grow(Session *s)
+{
+    size_t cap = s->tok_ht_cap ? s->tok_ht_cap * 2 : 32;
+    uint64_t *nk = calloc(cap, sizeof *nk);
+    uint32_t *nv = calloc(cap, sizeof *nv);
+    if (!nk || !nv) { free(nk); free(nv); return 0; }
+    size_t mask = cap - 1, live = 0;
+    for (size_t i = 0; i < s->tok_ht_cap; i++) {
+        uint64_t k = s->tok_ht_k[i];
+        if (k == 0 || k == UINT64_MAX) continue;
+        size_t idx = u64_hash(k) & mask;
+        while (nk[idx] != 0) idx = (idx + 1) & mask;
+        nk[idx] = k;
+        nv[idx] = s->tok_ht_v[i];
+        live++;
+    }
+    free(s->tok_ht_k);
+    free(s->tok_ht_v);
+    s->tok_ht_k = nk;
+    s->tok_ht_v = nv;
+    s->tok_ht_cap = cap;
+    s->tok_ht_used = live;
+    return 1;
+}
+
+static int tok_ht_insert(Session *s, uint64_t token, uint32_t seat_val)
+{
+    if (token == 0 || token == UINT64_MAX) return 0;
+    if (s->tok_ht_cap == 0 || (s->tok_ht_used + 1) * 10 >= s->tok_ht_cap * 7) {
+        if (!tok_ht_grow(s)) return 0;
+    }
+    size_t mask = s->tok_ht_cap - 1, idx = u64_hash(token) & mask;
+    size_t tomb = (size_t)-1;
+    for (;;) {
+        uint64_t k = s->tok_ht_k[idx];
+        if (k == 0) {
+            size_t put = (tomb != (size_t)-1) ? tomb : idx;
+            if (s->tok_ht_k[put] == 0) s->tok_ht_used++;
+            s->tok_ht_k[put] = token;
+            s->tok_ht_v[put] = seat_val;
+            return 1;
+        }
+        if (k == token) { s->tok_ht_v[idx] = seat_val; return 1; }
+        if (k == UINT64_MAX && tomb == (size_t)-1) tomb = idx;
+        idx = (idx + 1) & mask;
+    }
+}
+
+static void tok_ht_remove(Session *s, uint64_t token)
+{
+    if (!s->tok_ht_cap || token == 0 || token == UINT64_MAX) return;
+    size_t mask = s->tok_ht_cap - 1, idx = u64_hash(token) & mask;
+    for (;;) {
+        uint64_t k = s->tok_ht_k[idx];
+        if (k == 0) return;
+        if (k == token) {
+            s->tok_ht_k[idx] = UINT64_MAX;
+            s->tok_ht_v[idx] = 0;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static uint16_t tok_ht_find(const Session *s, uint64_t token)
+{
+    if (!s || !s->tok_ht_cap || token == 0 || token == UINT64_MAX) return SEAT_NONE;
+    size_t mask = s->tok_ht_cap - 1, idx = u64_hash(token) & mask;
+    for (;;) {
+        uint64_t k = s->tok_ht_k[idx];
+        if (k == 0) return SEAT_NONE;
+        if (k == token) {
+            uint32_t v = s->tok_ht_v[idx];
+            return v ? (uint16_t)(v - 1u) : SEAT_NONE;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static void tok_ht_rebuild(Session *s)
+{
+    free(s->tok_ht_k);
+    free(s->tok_ht_v);
+    s->tok_ht_k = NULL;
+    s->tok_ht_v = NULL;
+    s->tok_ht_cap = 0;
+    s->tok_ht_used = 0;
+    if (!s->game || !s->seat_tokens) return;
+    int n = s->game->num_players;
+    if (n > s->cap_seat_meta) n = s->cap_seat_meta;
+    for (int i = 0; i < n; i++) {
+        if (s->seat_tokens[i])
+            tok_ht_insert(s, s->seat_tokens[i], (uint32_t)i + 1u);
+    }
+}
+
 static int ensure_seat_meta(Session *s, uint16_t seat)
 {
     if (!s->game || seat >= s->game->num_players) return 0;
@@ -123,20 +259,63 @@ static uint64_t token_of_seat(const Session *s, uint16_t seat)
 static int set_seat_token(Session *s, uint16_t seat, uint64_t token)
 {
     if (!ensure_seat_meta(s, seat)) return 0;
+    uint64_t old = s->seat_tokens[seat];
+    if (old == token) return 1;
+    if (old) tok_ht_remove(s, old);
     s->seat_tokens[seat] = token;
+    if (token) tok_ht_insert(s, token, (uint32_t)seat + 1u);
     return 1;
 }
 
-static int seat_name_eq(const char *a, const char *b)
+static int token_in_use(const Session *s, uint64_t tok)
 {
-    while (*a && *b) {
-        unsigned char ca = (unsigned char)*a++;
-        unsigned char cb = (unsigned char)*b++;
-        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
-        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
-        if (ca != cb) return 0;
+    if (s->tok_ht_cap) return tok_ht_find(s, tok) != SEAT_NONE;
+    if (s->seat_tokens) {
+        int n = s->cap_seat_meta;
+        if (s->game && s->game->num_players < (uint16_t)n)
+            n = s->game->num_players;
+        for (int i = 0; i < n; i++)
+            if (s->seat_tokens[i] == tok) return 1;
     }
-    return *a == *b;
+    return 0;
+}
+
+static uint64_t random_u64(void)
+{
+    uint64_t v = 0;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return 0;
+    size_t got = 0;
+    while (got < sizeof v) {
+        ssize_t n = read(fd, (uint8_t *)&v + got, sizeof v - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    return got == sizeof v ? v : 0;
+}
+
+static uint64_t fallback_token(Session *s)
+{
+    uint64_t x = (uint64_t)now_ms() ^
+                 ((uint64_t)(uintptr_t)s << 32) ^
+                 ((++s->next_token) * 0x9E3779B97F4A7C15ULL);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static uint64_t generate_reconnect_token(Session *s)
+{
+    for (;;) {
+        uint64_t tok = random_u64();
+        if (tok == 0) tok = fallback_token(s);
+        if (tok == 0 || tok == UINT64_MAX || token_in_use(s, tok)) continue;
+        return tok;
+    }
 }
 #endif
 
@@ -156,11 +335,102 @@ static void emit_applied(Session *s, const Action *a)
 }
 
 #if !defined(PLATFORM_WEB)
+static int hconn_ht_grow(Session *s)
+{
+    size_t cap = s->hconn_ht_cap ? s->hconn_ht_cap * 2 : 32;
+    uint32_t *nk = calloc(cap, sizeof *nk);
+    uint32_t *nv = calloc(cap, sizeof *nv);
+    if (!nk || !nv) { free(nk); free(nv); return 0; }
+    size_t mask = cap - 1, live = 0;
+    for (size_t i = 0; i < s->hconn_ht_cap; i++) {
+        uint32_t k = s->hconn_ht_k[i];
+        if (k == 0 || k == UINT32_MAX) continue;
+        size_t idx = u32_hash(k) & mask;
+        while (nk[idx] != 0) idx = (idx + 1) & mask;
+        nk[idx] = k;
+        nv[idx] = s->hconn_ht_v[i];
+        live++;
+    }
+    free(s->hconn_ht_k);
+    free(s->hconn_ht_v);
+    s->hconn_ht_k = nk;
+    s->hconn_ht_v = nv;
+    s->hconn_ht_cap = cap;
+    s->hconn_ht_used = live;
+    return 1;
+}
+
+static int hconn_ht_set(Session *s, uint32_t conn, uint32_t slot_val)
+{
+    if (conn == 0 || conn == UINT32_MAX) return 0;
+    if (s->hconn_ht_cap == 0 || (s->hconn_ht_used + 1) * 10 >= s->hconn_ht_cap * 7) {
+        if (!hconn_ht_grow(s)) return 0;
+    }
+    size_t mask = s->hconn_ht_cap - 1, idx = u32_hash(conn) & mask;
+    size_t tomb = (size_t)-1;
+    for (;;) {
+        uint32_t k = s->hconn_ht_k[idx];
+        if (k == 0) {
+            size_t put = (tomb != (size_t)-1) ? tomb : idx;
+            if (s->hconn_ht_k[put] == 0) s->hconn_ht_used++;
+            s->hconn_ht_k[put] = conn;
+            s->hconn_ht_v[put] = slot_val;
+            return 1;
+        }
+        if (k == conn) { s->hconn_ht_v[idx] = slot_val; return 1; }
+        if (k == UINT32_MAX && tomb == (size_t)-1) tomb = idx;
+        idx = (idx + 1) & mask;
+    }
+}
+
+static int hconn_ht_get(const Session *s, uint32_t conn)
+{
+    if (!s->hconn_ht_cap || conn == 0 || conn == UINT32_MAX) return -1;
+    size_t mask = s->hconn_ht_cap - 1, idx = u32_hash(conn) & mask;
+    for (;;) {
+        uint32_t k = s->hconn_ht_k[idx];
+        if (k == 0) return -1;
+        if (k == conn) {
+            uint32_t v = s->hconn_ht_v[idx];
+            return v ? (int)(v - 1u) : -1;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static void hconn_ht_remove_key(Session *s, uint32_t conn)
+{
+    if (!s->hconn_ht_cap || conn == 0 || conn == UINT32_MAX) return;
+    size_t mask = s->hconn_ht_cap - 1, idx = u32_hash(conn) & mask;
+    for (;;) {
+        uint32_t k = s->hconn_ht_k[idx];
+        if (k == 0) return;
+        if (k == conn) {
+            s->hconn_ht_k[idx] = UINT32_MAX;
+            s->hconn_ht_v[idx] = 0;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static int hconn_slot_of(const Session *s, uint32_t conn)
+{
+    if (s->hconn_ht_cap) {
+        int slot = hconn_ht_get(s, conn);
+        if (slot >= 0 && slot < s->n_hconns && s->hconns[slot].conn == conn)
+            return slot;
+        return -1;
+    }
+    for (int i = 0; i < s->n_hconns; i++)
+        if (s->hconns[i].conn == conn) return i;
+    return -1;
+}
+
 static HostConn *hconn_find(Session *s, uint32_t conn)
 {
-    for (int i = 0; i < s->n_hconns; i++)
-        if (s->hconns[i].conn == conn) return &s->hconns[i];
-    return NULL;
+    int slot = hconn_slot_of(s, conn);
+    return slot >= 0 ? &s->hconns[slot] : NULL;
 }
 
 static HostConn *hconn_add(Session *s, uint32_t conn)
@@ -172,30 +442,50 @@ static HostConn *hconn_add(Session *s, uint32_t conn)
         s->hconns = p;
         s->cap_hconns = cap;
     }
-    HostConn *h = &s->hconns[s->n_hconns++];
+    int slot = s->n_hconns;
+    HostConn *h = &s->hconns[slot];
     h->conn = conn;
     h->seat = SEAT_NONE;
     h->token = 0;
+    h->last_resync_ms = 0;
+    h->slot = slot;
+    hconn_ht_set(s, conn, (uint32_t)slot + 1u);
+    s->n_hconns++;
     return h;
 }
 
 static void hconn_remove(Session *s, uint32_t conn)
 {
-    for (int i = 0; i < s->n_hconns; i++)
-        if (s->hconns[i].conn == conn) {
-            s->hconns[i] = s->hconns[s->n_hconns - 1];
-            s->n_hconns--;
-            return;
-        }
+    int slot = hconn_slot_of(s, conn);
+    if (slot < 0) return;
+    uint32_t removed_conn = s->hconns[slot].conn;
+    int last = s->n_hconns - 1;
+    hconn_ht_remove_key(s, removed_conn);
+    if (slot != last) {
+        s->hconns[slot] = s->hconns[last];
+        s->hconns[slot].slot = slot;
+        hconn_ht_set(s, s->hconns[slot].conn, (uint32_t)slot + 1u);
+    }
+    s->n_hconns--;
+}
+
+static int hconn_is_active_player(const Session *s, const HostConn *h)
+{
+    return s && s->game && h && h->seat != SEAT_NONE &&
+           h->seat < s->game->num_players &&
+           s->game->players[h->seat].used &&
+           s->game->players[h->seat].connected;
 }
 
 static void broadcast_action(Session *s, const Action *a)
 {
+    if (!s || !s->game || !s->server) return;
     uint8_t buf[1024];
     size_t n = proto_build_applied(buf, sizeof buf, s->game->seq, a);
     if (!n) return;
     for (int i = 0; i < s->n_hconns; i++)
-        net_server_send(s->server, s->hconns[i].conn, buf, n);
+        if (hconn_is_active_player(s, &s->hconns[i]))
+            net_server_send(s->server, s->hconns[i].conn, buf, n);
 }
 #endif
 
@@ -209,6 +499,11 @@ static void send_error(NetServer *srv, uint32_t conn, uint8_t code, const char *
     if (n) net_server_send(srv, conn, buf, n);
 }
 
+static void session_invalidate_snap(Session *s)
+{
+    if (s) s->snap_valid = 0;
+}
+
 // host: give the client the welcome, the board, and (if playing) a snapshot
 static void send_game_state(Session *s, uint32_t conn, uint16_t seat, uint64_t token)
 {
@@ -217,35 +512,65 @@ static void send_game_state(Session *s, uint32_t conn, uint16_t seat, uint64_t t
     size_t wn = proto_build_welcome(wbuf, sizeof wbuf, seat, token, seat == 0);
     if (wn) net_server_send(srv, conn, wbuf, wn);
 
-    if (s->board_text_len > 0) {
-        uint8_t *bbuf = malloc((size_t)s->board_text_len + 8);
-        if (bbuf) {
-            size_t bn = proto_build_board(bbuf, (size_t)s->board_text_len + 8,
-                                          s->board_text, (size_t)s->board_text_len);
-            if (bn) net_server_send(srv, conn, bbuf, bn);
-            free(bbuf);
-        }
-    }
+    if (s->board_pkt_len > 0)
+        net_server_send(srv, conn, s->board_pkt, s->board_pkt_len);
 
     // always send the snapshot: a lobby client replays lobby actions (joins,
     // START) through the same engine and must hold a GameState from the start
     if (s->game) {
-        size_t sz = snapshot_size(s->game);
-        if (sz) {
-            uint8_t *snap = malloc(sz);
-            uint8_t *sbuf = malloc(sz + 8);
-            if (snap && sbuf) {
-                size_t written = 0;
-                if (snapshot_write(s->game, snap, sz, &written) == MONO_OK &&
-                    written == sz) {
-                    size_t sn = proto_build_snapshot(sbuf, sz + 8, snap, written);
-                    if (sn) net_server_send(srv, conn, sbuf, sn);
+        if (!s->snap_valid || s->snap_seq != s->game->seq) {
+            s->snap_valid = 0;
+            free(s->snap_pkt);
+            s->snap_pkt = NULL;
+            s->snap_pkt_len = 0;
+            size_t sz = 0;
+            uint8_t *snap = NULL;
+            if (snapshot_encode_alloc_client(s->game, &snap, &sz) == MONO_OK &&
+                snap && sz > 0) {
+                uint8_t *sbuf = malloc(sz + 8);
+                if (sbuf) {
+                    size_t sn = proto_build_snapshot(sbuf, sz + 8, snap, sz);
+                    if (sn) {
+                        s->snap_pkt = sbuf;
+                        s->snap_pkt_len = sn;
+                        s->snap_seq = s->game->seq;
+                        s->snap_valid = 1;
+                        sbuf = NULL;
+                    }
                 }
+                free(sbuf);
             }
             free(snap);
-            free(sbuf);
+        }
+        if (s->snap_valid && s->snap_pkt_len > 0)
+            net_server_send(srv, conn, s->snap_pkt, s->snap_pkt_len);
+    }
+}
+
+static void compact_lobby_seats(Session *s, uint16_t removed, uint16_t old_np)
+{
+    for (int i = 0; i < s->n_hconns; i++) {
+        if (s->hconns[i].seat == removed) {
+            s->hconns[i].seat = SEAT_NONE;
+            s->hconns[i].token = 0;
+        } else if (s->hconns[i].seat != SEAT_NONE && s->hconns[i].seat > removed) {
+            s->hconns[i].seat--;
         }
     }
+    if (s->seat_tokens && old_np > 0) {
+        int lim = s->cap_seat_meta;
+        if (lim > old_np) lim = old_np;
+        for (int i = (int)removed; i + 1 < lim; i++) {
+            s->seat_tokens[i] = s->seat_tokens[i + 1];
+            s->turn_timeouts[i] = s->turn_timeouts[i + 1];
+        }
+        int last = (int)old_np - 1;
+        if (last >= 0 && last < s->cap_seat_meta) {
+            s->seat_tokens[last] = 0;
+            s->turn_timeouts[last] = 0;
+        }
+    }
+    tok_ht_rebuild(s);
 }
 
 static void host_reclaim_seat(Session *s, uint32_t conn, uint16_t seat, uint64_t tok)
@@ -274,13 +599,15 @@ static void host_reclaim_seat(Session *s, uint32_t conn, uint16_t seat, uint64_t
             size_t n = proto_build_applied(buf, sizeof buf, s->game->seq, &ra);
             if (n)
                 for (int i = 0; i < s->n_hconns; i++)
-                    if (s->hconns[i].conn != conn)
+                    if (s->hconns[i].conn != conn &&
+                        hconn_is_active_player(s, &s->hconns[i]))
                         net_server_send(s->server, s->hconns[i].conn, buf, n);
             emit_applied(s, &ra);
             return;
         }
     }
     s->game->players[seat].connected = 1;
+    session_invalidate_snap(s);
     send_game_state(s, conn, seat, tok);
 }
 
@@ -303,6 +630,10 @@ static void host_on_message(void *ctx, uint32_t conn, const uint8_t *data, size_
 
         HostConn *h = hconn_find(s, conn);
         if (!h) return;
+        if (h->seat != SEAT_NONE) {
+            send_error(s->server, conn, PERR_ILLEGAL, "already joined");
+            return;
+        }
         if (getenv("MONO_TRACE")) {
             fprintf(stderr, "[host] HELLO name='%s' resume=%llu phase=%u p1_conn=%u p1_name='%s'\n",
                     name, (unsigned long long)resume, s->game ? s->game->phase : 99,
@@ -312,32 +643,30 @@ static void host_on_message(void *ctx, uint32_t conn, const uint8_t *data, size_
 
         if (resume != 0 && s->game) {
             // reconnect: find a matching token (allows taking over stale socket too)
-            for (uint16_t seat = 0; seat < s->game->num_players; seat++) {
-                if (s->game->players[seat].used &&
-                    token_of_seat(s, seat) == resume) {
-                    host_reclaim_seat(s, conn, seat, resume);
-                    return;
-                }
+            uint16_t found = tok_ht_find(s, resume);
+            if (found != SEAT_NONE && found < s->game->num_players &&
+                s->game->players[found].used &&
+                token_of_seat(s, found) == resume) {
+                host_reclaim_seat(s, conn, found, resume);
+                return;
             }
-        }
-        // reconnect fallback: if game already started, allow reclaiming an
-        // offline seat with matching player name
-        if (s->game && s->game->phase != PH_LOBBY && name[0]) {
-            for (uint16_t seat = 1; seat < s->game->num_players; seat++) {
-                if (s->game->players[seat].used && !s->game->players[seat].connected &&
-                    seat_name_eq(s->game->players[seat].name, name)) {
-                    uint64_t tok = token_of_seat(s, seat);
-                    if (!tok) {
-                        tok = ++s->next_token;
-                        set_seat_token(s, seat, tok);
+            if (s->tok_ht_cap == 0) {
+                for (uint16_t seat = 0; seat < s->game->num_players; seat++) {
+                    if (s->game->players[seat].used &&
+                        token_of_seat(s, seat) == resume) {
+                        host_reclaim_seat(s, conn, seat, resume);
+                        return;
                     }
-                    host_reclaim_seat(s, conn, seat, tok);
-                    return;
                 }
             }
         }
-
         // fresh join
+        if (!s->game) return;
+        if (s->max_players > 0 &&
+            (int)s->game->num_players >= s->max_players) {
+            send_error(s->server, conn, PERR_FULL, "lobby is full");
+            return;
+        }
         Action a = { .type = ACT_JOIN };
         mono_str_copy(a.u.name, sizeof a.u.name, name);
         uint16_t seat = s->game->num_players;
@@ -350,9 +679,10 @@ static void host_on_message(void *ctx, uint32_t conn, const uint8_t *data, size_
             return;
         }
         h->seat = seat;
-        h->token = ++s->next_token;
+        h->token = generate_reconnect_token(s);
         s->game->players[seat].connected = 1;
         set_seat_token(s, seat, h->token);
+        session_invalidate_snap(s);
         // the snapshot already contains this join: broadcast it to everyone
         // EXCEPT the new connection
         send_game_state(s, conn, seat, h->token);
@@ -361,7 +691,8 @@ static void host_on_message(void *ctx, uint32_t conn, const uint8_t *data, size_
             size_t n = proto_build_applied(buf, sizeof buf, s->game->seq, &a);
             if (n)
                 for (int i = 0; i < s->n_hconns; i++)
-                    if (s->hconns[i].conn != conn)
+                    if (s->hconns[i].conn != conn &&
+                        hconn_is_active_player(s, &s->hconns[i]))
                         net_server_send(s->server, s->hconns[i].conn, buf, n);
         }
         emit_applied(s, &a);
@@ -380,6 +711,16 @@ static void host_on_message(void *ctx, uint32_t conn, const uint8_t *data, size_
             return;
         }
         a.player = h->seat;       // never trust a client-stamped seat
+        if (a.type == ACT_JOIN || a.type == ACT_ADD_BOT ||
+            a.type == ACT_START || a.type == ACT_REJOIN) {
+            send_error(s->server, conn, PERR_ILLEGAL, "action not allowed");
+            proto_action_free(&a);
+            return;
+        }
+        a.outcome = 0;
+        int was_lobby = (s->game && s->game->phase == PH_LOBBY);
+        uint16_t leaving_seat = h->seat;
+        uint16_t old_np = s->game ? s->game->num_players : 0;
 
         // guests cannot speak for others; the host's UI is seat 0
         MonoStatus st = game_check(s->game, &a);
@@ -390,6 +731,10 @@ static void host_on_message(void *ctx, uint32_t conn, const uint8_t *data, size_
         }
         st = game_apply(s->game, &a);
         if (st == MONO_OK) {
+            a.outcome = game_capture_outcome(s->game);
+            session_invalidate_snap(s);
+            if (a.type == ACT_LEAVE && was_lobby)
+                compact_lobby_seats(s, leaving_seat, old_np);
             broadcast_action(s, &a);
             emit_applied(s, &a);
         } else {
@@ -402,6 +747,10 @@ static void host_on_message(void *ctx, uint32_t conn, const uint8_t *data, size_
     case MSG_RESYNC: {
         HostConn *h = hconn_find(s, conn);
         if (!h || h->seat == SEAT_NONE) return;
+        uint64_t now = now_ms();
+        if (h->last_resync_ms && now - h->last_resync_ms < 1000) return;
+        if (net_server_conn_out_pending(s->server, conn)) return;
+        h->last_resync_ms = now;
         send_game_state(s, conn, h->seat, h->token);
         return;
     }
@@ -432,8 +781,23 @@ static void host_on_close(void *ctx, uint32_t conn)
     Session *s = ctx;
     HostConn *h = hconn_find(s, conn);
     if (!h) return;
-    if (h->seat != SEAT_NONE && s->game && s->game->phase != PH_LOBBY) {
-        Action a = { .type = ACT_LEAVE, .player = h->seat };
+    uint16_t seat = h->seat;
+    int lobby = (s->game && s->game->phase == PH_LOBBY);
+    uint16_t old_np = s->game ? s->game->num_players : 0;
+    if (seat != SEAT_NONE && s->game) {
+        if (lobby) {
+            // Remove the connection before compaction so broadcasts do not
+            // target its stale seat slot.
+            hconn_remove(s, conn);
+            Action a = { .type = ACT_LEAVE, .player = seat };
+            if (game_apply(s->game, &a) == MONO_OK) {
+                compact_lobby_seats(s, seat, old_np);
+                broadcast_action(s, &a);
+                emit_applied(s, &a);
+            }
+            return;
+        }
+        Action a = { .type = ACT_LEAVE, .player = seat };
         if (game_apply(s->game, &a) == MONO_OK) {
             broadcast_action(s, &a);
             emit_applied(s, &a);
@@ -482,25 +846,48 @@ static void client_on_message(void *ctx, const uint8_t *data, size_t len)
             notify_conn(s, SS_ERROR, err);
             return;
         }
-        if (s->board && s->owns_board) board_free(s->board);
-        s->board = b;
-        s->owns_board = 1;
+        if (!s->game) {
+            if (s->board && s->owns_board) board_free(s->board);
+            s->board = b;
+            s->owns_board = 1;
+        } else {
+            if (s->pending_board) board_free(s->pending_board);
+            s->pending_board = b;
+        }
         return;
     }
 
     case MSG_SNAPSHOT: {
-        if (!s->board) return;      // board must arrive first
+        Board *use_board = s->pending_board ? s->pending_board : s->board;
+        if (!use_board) return;     // board must arrive first
         if (m.body_len < 4) return;
         size_t slen = (size_t)m.body[0] | ((size_t)m.body[1] << 8) |
                       ((size_t)m.body[2] << 16) | ((size_t)m.body[3] << 24);
         if (slen > m.body_len - 4) return;
-        if (s->game) game_free(s->game);
         MonoStatus st;
-        s->game = snapshot_read(s->board, m.body + 4, slen, &st);
-        if (!s->game) {
+        GameState *ng = snapshot_read(use_board, m.body + 4, slen, &st);
+        if (!ng) {
+            if (s->pending_board) {
+                board_free(s->pending_board);
+                s->pending_board = NULL;
+            }
             notify_conn(s, SS_ERROR, mono_status_str(st));
             return;
         }
+        if (s->pending_board) {
+            if (s->game) {
+                game_free(s->game);
+                s->game = NULL;
+            }
+            if (s->board && s->owns_board) board_free(s->board);
+            s->board = s->pending_board;
+            s->owns_board = 1;
+            s->pending_board = NULL;
+        } else if (s->game) {
+            game_free(s->game);
+            s->game = NULL;
+        }
+        s->game = ng;
         s->state = SS_ACTIVE;
         return;
     }
@@ -513,8 +900,15 @@ static void client_on_message(void *ctx, const uint8_t *data, size_t len)
             a.player == s->pending_action.player) {
             s->has_pending = 0;
         }
+        int was_lobby = (s->game && s->game->phase == PH_LOBBY);
         MonoStatus st = game_apply(s->game, &a);
-        if (st == MONO_OK) emit_applied(s, &a);
+        if (st == MONO_OK) {
+            if (a.type == ACT_LEAVE && was_lobby && s->seat != SEAT_NONE) {
+                if (s->seat == a.player) s->seat = SEAT_NONE;
+                else if (s->seat > a.player) s->seat--;
+            }
+            emit_applied(s, &a);
+        }
         proto_action_free(&a);
         if (st != MONO_OK) {
             // desync: request a resync
@@ -575,6 +969,7 @@ static Session *session_new(SessionMode mode, SessionHooks *hooks, MonoStatus *e
     if (!s) { if (err) *err = MONO_ENOMEM; return NULL; }
     s->mode = mode;
     s->state = SS_CONNECTING;
+    s->seat = SEAT_NONE;
     s->ping_ms = -1;
     s->timer_turn_seat = SEAT_NONE;
     s->timer_bid_seat = SEAT_NONE;
@@ -632,6 +1027,7 @@ Session *session_create_host(Board *board, const GameRules *rules,
     if (!s->game) { free(s); if (err) *err = st; return NULL; }
     s->seat = 0;
     s->state = SS_ACTIVE;
+    s->max_players = 8;
 
     ServerCallbacks cbs = {
         .on_open = host_on_open,
@@ -646,6 +1042,19 @@ Session *session_create_host(Board *board, const GameRules *rules,
     s->board_text = malloc(1 << 16);
     if (s->board_text)
         s->board_text_len = board_write(board, s->board_text, 1 << 16);
+    if (s->board_text_len > 0) {
+        uint8_t *bbuf = malloc((size_t)s->board_text_len + 8);
+        if (bbuf) {
+            size_t bn = proto_build_board(bbuf, (size_t)s->board_text_len + 8,
+                                          s->board_text, (size_t)s->board_text_len);
+            if (bn) {
+                s->board_pkt = bbuf;
+                s->board_pkt_len = bn;
+            } else {
+                free(bbuf);
+            }
+        }
+    }
     return s;
 #endif
 }
@@ -674,9 +1083,17 @@ void session_destroy(Session *s)
     if (s->server) net_server_destroy(s->server);
 #endif
     if (s->game) game_free(s->game);
+    if (s->pending_board && s->pending_board != s->board)
+        board_free(s->pending_board);
     if (s->board && s->owns_board) board_free(s->board);
     free(s->hconns);
     free(s->board_text);
+    free(s->board_pkt);
+    free(s->snap_pkt);
+    free(s->hconn_ht_k);
+    free(s->hconn_ht_v);
+    free(s->tok_ht_k);
+    free(s->tok_ht_v);
     free(s->seat_tokens);
     free(s->turn_timeouts);
     free(s);
@@ -709,12 +1126,21 @@ MonoStatus session_submit(Session *s, const Action *a)
     }
 
     // offline / host: validate and apply locally
-    MonoStatus st = game_apply(s->game, a);
+    if (s->mode == SES_HOSTING && s->max_players > 0 && s->game &&
+        (a->type == ACT_JOIN || a->type == ACT_ADD_BOT) &&
+        (int)s->game->num_players >= s->max_players)
+        return MONO_ELIMIT;
+    Action out = *a;
+    out.outcome = 0;
+    MonoStatus st = game_apply(s->game, &out);
     if (st != MONO_OK) return st;
 #if !defined(PLATFORM_WEB)
-    if (s->mode == SES_HOSTING) broadcast_action(s, a);
+    if (s->mode == SES_HOSTING) {
+        out.outcome = game_capture_outcome(s->game);
+        broadcast_action(s, &out);
+    }
 #endif
-    emit_applied(s, a);
+    emit_applied(s, &out);
     return MONO_OK;
 }
 
@@ -730,12 +1156,29 @@ static int32_t seat_turn_limit_ms(Session *s, uint16_t seat)
 static void broadcast_timers(Session *s, int turn_rem, int turn_lim, int bid_rem)
 {
     if (s->mode != SES_HOSTING || !s->server) return;
+    int active = 0;
+    for (int i = 0; i < s->n_hconns; i++)
+        if (hconn_is_active_player(s, &s->hconns[i])) active++;
+    if (active == 0) {
+        s->last_timer_valid = 0;
+        s->last_timer_count = 0;
+        return;
+    }
+    if (s->last_timer_valid && s->last_timer_count == active &&
+        s->last_timer_tr == turn_rem && s->last_timer_tl == turn_lim &&
+        s->last_timer_br == bid_rem)
+        return;
     uint8_t buf[20];
     size_t n = proto_build_timer(buf, sizeof buf, turn_rem, turn_lim, bid_rem);
     if (!n) return;
     for (int i = 0; i < s->n_hconns; i++)
-        if (s->hconns[i].seat != SEAT_NONE)
+        if (hconn_is_active_player(s, &s->hconns[i]))
             net_server_send(s->server, s->hconns[i].conn, buf, n);
+    s->last_timer_valid = 1;
+    s->last_timer_count = active;
+    s->last_timer_tr = turn_rem;
+    s->last_timer_tl = turn_lim;
+    s->last_timer_br = bid_rem;
 }
 
 static void force_timeout_turn(Session *s, uint16_t seat)
@@ -877,6 +1320,14 @@ MonoStatus session_tick(Session *s, int timeout_ms)
 
 // client-side join: remember the name; the HELLO goes out in session_tick
 // as soon as the socket is connected. Reconnection passes the old token.
+void session_set_max_players(Session *s, int max_players)
+{
+    if (!s) return;
+    if (max_players <= 0) max_players = 8;
+    if (max_players < 2) max_players = 2;
+    s->max_players = max_players;
+}
+
 MonoStatus session_client_set_name(Session *s, const char *name)
 {
     if (!s || s->mode != SES_CLIENT) return MONO_EINVAL;

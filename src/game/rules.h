@@ -21,6 +21,8 @@
 #define MONO_NAME_LEN   24
 #define SEAT_NONE       0xFFFFu
 #define OWNER_NONE      0u          // Ownership.owner: 0 = unowned, else seat+1
+#define MAX_TRADES_PER_SENDER 64
+#define MAX_TRADES_TOTAL 65535u
 
 typedef enum {
     PH_LOBBY,
@@ -79,11 +81,57 @@ typedef struct {
     uint8_t  type;          // ActionType
     uint16_t player;        // seat; the host stamps this from the connection
     int32_t  a;
+    uint32_t outcome;       // host replay result (dice/card), 0 = roll/draw normally
     union {
         char       name[MONO_NAME_LEN];
         TradeOffer trade;
     } u;
 } Action;
+
+// Packed host-provided replay outcomes carried in Action.outcome.
+// bits 0..2: die0, bits 3..5: die1, bit 6: has dice,
+// bit 7: has card, bit 8: card deck, bits 9..24: card index.
+#define ACTION_OUTCOME_HAS_DICE (1u << 6)
+#define ACTION_OUTCOME_HAS_CARD (1u << 7)
+
+static inline uint32_t action_outcome_dice(int d0, int d1)
+{
+    return ACTION_OUTCOME_HAS_DICE |
+           ((uint32_t)d0 & 7u) | (((uint32_t)d1 & 7u) << 3);
+}
+
+static inline uint32_t action_outcome_card(int deck, int idx)
+{
+    return ACTION_OUTCOME_HAS_CARD | (((uint32_t)deck & 1u) << 8) |
+           (((uint32_t)idx & 0xFFFFu) << 9);
+}
+
+static inline uint32_t action_outcome_merge(uint32_t a, uint32_t b)
+{
+    return a | b;
+}
+
+static inline int action_outcome_has_dice(uint32_t outcome)
+{
+    return (outcome & ACTION_OUTCOME_HAS_DICE) != 0;
+}
+
+static inline void action_outcome_get_dice(uint32_t outcome, int *d0, int *d1)
+{
+    if (d0) *d0 = (int)(outcome & 7u);
+    if (d1) *d1 = (int)((outcome >> 3) & 7u);
+}
+
+static inline int action_outcome_has_card(uint32_t outcome)
+{
+    return (outcome & ACTION_OUTCOME_HAS_CARD) != 0;
+}
+
+static inline void action_outcome_get_card(uint32_t outcome, int *deck, int *idx)
+{
+    if (deck) *deck = (int)((outcome >> 8) & 1u);
+    if (idx) *idx = (int)((outcome >> 9) & 0xFFFFu);
+}
 
 // Host-configurable house rules. Travels to clients in the game setup.
 typedef struct {
@@ -185,8 +233,16 @@ typedef struct {
     uint16_t   current;
     uint16_t   num_players;
     uint16_t   cap_players;
+    uint16_t   active_count;   // derived: seated, not bankrupt
+    uint16_t   auction_rem;    // derived: active seats not passed in auction
     Player    *players;
     Ownership *own;            // board->num_squares entries
+
+    // Derived name lookup (ASCII case-insensitive; not serialized).
+    // name_ht stores seat+1; 0 = empty, UINT32_MAX = tombstone.
+    uint32_t  *name_ht;
+    size_t     name_ht_cap;
+    size_t     name_ht_used;
 
     uint8_t    doubles;
     uint8_t    dice[2];
@@ -223,6 +279,13 @@ typedef struct {
     Event     *events;         // transient output of the last apply
     int        num_events;
     int        cap_events;
+
+    // transient replay inputs from Action.outcome (never serialized)
+    uint8_t    replay_has_dice;
+    uint8_t    replay_dice[2];
+    uint8_t    replay_has_card;
+    uint8_t    replay_card_deck;
+    uint16_t   replay_card_index;
 } GameState;
 
 // Creates a lobby for `num_seats_hint` players (grows as needed). The board
@@ -238,6 +301,10 @@ MonoStatus game_apply(GameState *g, const Action *act);
 // Legality probe used by the UI and by the host before accepting an action.
 MonoStatus game_check(const GameState *g, const Action *act);
 
+// Packs the dice/card results emitted by the last game_apply into an
+// Action.outcome for host-to-client replay. Returns 0 if none were random.
+uint32_t game_capture_outcome(const GameState *g);
+
 // --- queries the UI needs (all const) --------------------------------------
 
 int  game_rent(const GameState *g, int sq, int dice_total);
@@ -246,10 +313,13 @@ int  game_net_worth(const GameState *g, uint16_t seat);
 int  game_can_build(const GameState *g, uint16_t seat, int sq);
 int  game_can_sell(const GameState *g, uint16_t seat, int sq);
 int  game_can_mortgage(const GameState *g, uint16_t seat, int sq);
+int  game_can_trade_property(const GameState *g, int sq);
 int  game_unmortgage_cost(const GameState *g, int sq);
 int  game_active_count(const GameState *g);          // seated, not bankrupt
 int  game_count_owned(const GameState *g, uint16_t seat, uint8_t square_type);
 uint16_t game_next_active(const GameState *g, uint16_t seat);
+uint16_t game_find_seat_by_name(const GameState *g, const char *name);
+void game_rebuild_caches(GameState *g);
 const OpenTrade *game_find_trade(const GameState *g, uint32_t id);
 const OpenTrade *game_first_trade_to(const GameState *g, uint16_t seat);
 

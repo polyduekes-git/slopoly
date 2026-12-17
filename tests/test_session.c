@@ -63,7 +63,8 @@ int main(void)
 {
     MonoStatus err;
     HookLog hlog = { 0 }, clog = { 0 };
-    Session *host = NULL, *client = NULL;
+    Session *host = NULL, *client = NULL, *client2 = NULL;
+    Session *host2 = NULL, *ca = NULL, *cb = NULL;
     Board *board = NULL;
 
     // --- host side ---------------------------------------------------------
@@ -92,11 +93,31 @@ int main(void)
     pump(host, client, 300);
 
     FATAL(session_state(client) == SS_ACTIVE, "client became active");
+    CHECK(session_seat(client) == 1, "client got seat 1");
+    CHECK(clog.errors == 0, "no client errors");
+
+    // --- lobby disconnect removes seat and frees name for reconnect ----------
+    session_destroy(client);
+    client = NULL;
+    for (int i = 0; i < 40; i++) session_tick(host, 2);
+    CHECK(session_game(host)->num_players == 1,
+          "lobby disconnect removes player seat");
+    client = session_create_client("127.0.0.1:59999", &ch, &err);
+    FATAL(client != NULL, "rejoin client creates");
+    CHECK(session_client_set_name(client, "Guest") == MONO_OK,
+          "rejoin client name set");
+    pump(host, client, 300);
+    FATAL(session_state(client) == SS_ACTIVE,
+          "rejoined client active in lobby");
+    CHECK(session_seat(client) == 1, "rejoined client gets seat 1");
+    CHECK(session_game(host)->num_players == 2,
+          "lobby back to two players");
+    CHECK(session_game(client)->num_players == 2,
+          "rejoined client sees two players");
+
     const GameState *cg = session_game(client);
     const GameState *hg = session_game(host);
     FATAL(cg != NULL && cg->num_players == 2, "client sees two players");
-    CHECK(session_seat(client) == 1, "client got seat 1");
-    CHECK(clog.errors == 0, "no client errors");
 
     // --- host starts the game ------------------------------------------------
     Action start = { .type = ACT_START, .player = 0 };
@@ -216,10 +237,12 @@ int main(void)
               "host and reconnected client agree after client action");
     }
 
-    // verify turn timer limit (90s = 90000ms) and name-based reconnect fallback
+    // verify turn timer limit (90s = 90000ms)
     int tr = -1, tl = -1, br = -1;
     session_timers(host, &tr, &tl, &br);
     CHECK(tl == 90000 && tr > 0 && tr <= 90000, "host turn timer starts at 90s");
+
+    // Name-only reconnect without a token must be refused.
     session_destroy(client);
     client = NULL;
     for (int i = 0; i < 40; i++) session_tick(host, 2);
@@ -227,14 +250,78 @@ int main(void)
     SessionHooks ch3 = { on_applied, on_conn, &clog3 };
     client = session_create_client("127.0.0.1:59999", &ch3, &err);
     FATAL(client != NULL, "name-reconnect client creates");
-    CHECK(session_client_set_name(client, "player 2") == MONO_OK, "name set (case-insensitive)");
+    CHECK(session_client_set_name(client, "gUeSt") == MONO_OK, "name set (case-insensitive)");
     pump(host, client, 300);
-    FATAL(session_state(client) == SS_ACTIVE, "name-reconnected client active");
-    CHECK(session_seat(client) == 1, "name-reconnected client kept seat 1");
-    CHECK(same_money(session_game(host), session_game(client)),
-          "name-reconnected client matches host");
+    CHECK(session_state(client) != SS_ACTIVE, "name-only reconnect rejected");
+    CHECK(session_seat(client) == SEAT_NONE, "rejected name reconnect gets no seat");
+    CHECK(session_game(host)->players[1].connected == 0,
+          "host seat remains disconnected after rejected name reconnect");
+
+    // --- host-configurable lobby cap -----------------------------------------
+    session_set_max_players(NULL, 2);
+    session_set_max_players(host, 2);
+    Action addbot = { .type = ACT_ADD_BOT };
+    snprintf(addbot.u.name, sizeof addbot.u.name, "OverflowBot");
+    CHECK(session_submit(host, &addbot) == MONO_ELIMIT,
+          "host add-bot rejected at lobby cap");
+    SessionHooks chcap = { on_applied, on_conn, &clog };
+    client2 = session_create_client("127.0.0.1:59999", &chcap, &err);
+    FATAL(client2 != NULL, "cap-test client creates");
+    pump(host, client2, 50);
+    CHECK(session_client_set_name(client2, "Overflow") == MONO_OK, "cap name set");
+    pump(host, client2, 300);
+    CHECK(session_state(client2) != SS_ACTIVE, "third player rejected by lobby cap");
+    CHECK(session_seat(client2) == SEAT_NONE, "rejected client gets no seat");
+    CHECK(session_game(host)->num_players == 2, "host lobby stays at cap");
+
+    // --- lobby leave renumbers remaining client's local seat -----------------
+    HookLog h2log = { 0 }, calog = { 0 }, cblog = { 0 };
+    SessionHooks h2h = { on_applied, on_conn, &h2log };
+    SessionHooks cah = { on_applied, on_conn, &calog };
+    SessionHooks cbh = { on_applied, on_conn, &cblog };
+    GameRules rules2 = game_rules_default();
+    host2 = session_create_host(board, &rules2, "127.0.0.1", 59998, &h2h, &err);
+    FATAL(host2 != NULL, "second host creates");
+    Action j0b = { .type = ACT_JOIN };
+    snprintf(j0b.u.name, sizeof j0b.u.name, "Host2");
+    CHECK(session_submit(host2, &j0b) == MONO_OK, "second host seat joins");
+    ca = session_create_client("127.0.0.1:59998", &cah, &err);
+    FATAL(ca != NULL, "lobby leaver client creates");
+    pump(host2, ca, 50);
+    CHECK(session_client_set_name(ca, "N1") == MONO_OK, "N1 name set");
+    pump(host2, ca, 300);
+    FATAL(session_state(ca) == SS_ACTIVE && session_seat(ca) == 1, "N1 active seat 1");
+    Action fake_join = { .type = ACT_JOIN };
+    snprintf(fake_join.u.name, sizeof fake_join.u.name, "FakeGuest");
+    CHECK(session_submit(ca, &fake_join) == MONO_OK, "guest queues fake join");
+    pump(host2, ca, 80);
+    CHECK(session_game(host2)->num_players == 2,
+          "guest ACT_JOIN is rejected in lobby");
+    cb = session_create_client("127.0.0.1:59998", &cbh, &err);
+    FATAL(cb != NULL, "remaining client creates");
+    pump(host2, cb, 50);
+    CHECK(session_client_set_name(cb, "N2") == MONO_OK, "N2 name set");
+    pump(host2, cb, 300);
+    FATAL(session_state(cb) == SS_ACTIVE && session_seat(cb) == 2, "N2 active seat 2");
+    Action leave = { .type = ACT_LEAVE, .player = 1 };
+    CHECK(session_submit(ca, &leave) == MONO_OK, "N1 leaves lobby");
+    pump(host2, cb, 100);
+    CHECK(session_game(host2)->num_players == 2, "host removed leaver");
+    CHECK(session_seat(cb) == 1, "N2 local seat renumbered to 1");
+    CHECK(session_game(cb)->num_players == 2, "N2 sees compacted lobby");
+    Action start2 = { .type = ACT_START, .player = 0 };
+    CHECK(session_submit(host2, &start2) == MONO_OK, "host2 starts after leave");
+    pump(host2, cb, 100);
+    CHECK(session_game(cb)->phase == PH_ROLL, "N2 saw game start");
+    CHECK(session_game(cb)->current == session_seat(cb) ||
+          session_game(cb)->current == 0,
+          "N2 local seat matches a valid turn seat");
 
 fail:
+    session_destroy(cb);
+    session_destroy(ca);
+    session_destroy(host2);
+    session_destroy(client2);
     session_destroy(client);
     session_destroy(host);
     board_free(board);

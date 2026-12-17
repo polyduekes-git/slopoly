@@ -90,4 +90,8 @@ MonoStatus session_resync_client(Session *s, uint32_t conn);
 MonoStatus session_client_set_name(Session *s, const char *name);
 MonoStatus session_client_set_resume_token(Session *s, uint64_t token);
 
+// Host mode: maximum seats including the host (minimum 2, default 8).
+// Non-positive values restore the default.
+void session_set_max_players(Session *s, int max_players);
+
 #endif

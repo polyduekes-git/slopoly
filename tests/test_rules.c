@@ -3,6 +3,7 @@
 #include <string.h>
 #include "../src/game/rules.h"
 #include "../src/game/snapshot.h"
+#include "../src/server/proto.h"
 
 static int failures;
 
@@ -116,6 +117,9 @@ static void test_rent_rules(void)
     g->rules.double_rent_full = 0;
     g->own[1].houses = 0;
     CHECK(game_rent(g, 1, 7) == 2, "single rent when full-set doubling disabled");
+    g->own[1].mortgaged = 1;
+    CHECK(game_rent(g, 1, 7) == 0, "mortgaged property collects no rent");
+    g->own[1].mortgaged = 0;
 
     // railroads scale with the count owned
     g->own[5].owner = 2;
@@ -291,6 +295,46 @@ static void test_trade(void)
     empty.u.trade.to = 1;
     CHECK(game_check(g, &empty) == MONO_EILLEGAL, "empty trade rejected");
 
+    // a bare property cannot be traded out of a group that has houses
+    g->phase = PH_END_TURN;
+    g->own[1].owner = 1;
+    g->own[3].owner = 1;
+    g->own[1].houses = 1;
+    g->own[3].houses = 0;
+    uint16_t group_give[1] = { 3 };
+    Action group_offer = {
+        .type = ACT_TRADE_OFFER, .player = 0,
+        .u.trade = { .to = 1, .num_give = 1, .give = group_give },
+    };
+    CHECK(game_check(g, &group_offer) == MONO_EILLEGAL,
+          "cannot trade property from group with houses");
+    g->own[1].houses = 0;
+    CHECK(game_check(g, &group_offer) == MONO_OK,
+          "group trade allowed after houses sold");
+
+    // 64 open trades per sender, independent of other senders
+    g->phase = PH_END_TURN;
+    g->players[0].cash = 1500;
+    g->players[2].cash = 1500;
+    Action spam = {
+        .type = ACT_TRADE_OFFER, .player = 0,
+        .u.trade = { .to = 1, .cash = 1 },
+    };
+    int sent0 = 0;
+    for (int i = 0; i < 64; i++) {
+        Action a = spam;
+        if (game_apply(g, &a) == MONO_OK) sent0++;
+    }
+    CHECK(sent0 == 64, "sender can open 64 trades");
+    CHECK(game_check(g, &spam) == MONO_ELIMIT,
+          "65th trade from same sender rejected");
+    Action other = {
+        .type = ACT_TRADE_OFFER, .player = 2,
+        .u.trade = { .to = 1, .cash = 1 },
+    };
+    CHECK(game_check(g, &other) == MONO_OK,
+          "another sender can still open trades");
+
     free_fixture(&f);
 }
 
@@ -441,6 +485,14 @@ static void snapshot_roundtrip(const GameState *g)
     CHECK(r != NULL, "snapshot reads back");
     if (r) {
         CHECK(same_state(g, r), "snapshot roundtrip preserves state");
+        CHECK(r->active_count == g->active_count,
+              "snapshot preserves active_count");
+        CHECK(r->auction_rem == g->auction_rem,
+              "snapshot preserves auction_rem");
+        for (uint16_t s = 0; s < g->num_players; s++)
+            if (g->players[s].used)
+                CHECK(game_find_seat_by_name(r, g->players[s].name) == s,
+                      "snapshot rebuilds name hash");
         game_free(r);
     }
 
@@ -452,7 +504,136 @@ static void snapshot_roundtrip(const GameState *g)
         CHECK(snapshot_write(g, buf, sz - 1, NULL) == MONO_ELIMIT,
               "undersized snapshot buffer rejected");
     }
+
+    uint8_t *abuf = NULL;
+    size_t alen = 0;
+    MonoStatus ast = snapshot_encode_alloc(g, &abuf, &alen);
+    CHECK(ast == MONO_OK && abuf != NULL && alen == sz,
+          "single-pass snapshot alloc matches size");
+    if (abuf) {
+        CHECK(memcmp(abuf, buf, sz) == 0,
+              "single-pass snapshot matches two-pass bytes");
+        GameState *ar = snapshot_read(g->board, abuf, alen, &err);
+        CHECK(ar != NULL, "single-pass snapshot reads back");
+        if (ar) {
+            CHECK(same_state(g, ar), "single-pass snapshot preserves state");
+            game_free(ar);
+        }
+        free(abuf);
+    }
+    CHECK(snapshot_encode_alloc(NULL, &abuf, &alen) == MONO_EINVAL,
+          "single-pass snapshot rejects NULL game");
+    CHECK(snapshot_encode_alloc(g, NULL, &alen) == MONO_EINVAL,
+          "single-pass snapshot rejects NULL out_buf");
+    CHECK(snapshot_encode_alloc(g, &abuf, NULL) == MONO_EINVAL,
+          "single-pass snapshot rejects NULL out_len");
     free(buf);
+}
+
+static void test_derived_caches(void)
+{
+    GameRules r = game_rules_default();
+    MonoStatus st;
+    Board *b = board_classic();
+    GameState *g = game_new(b, &r, 5, &st);
+    CHECK(g != NULL, "cache fixture allocates");
+    if (!g) { board_free(b); return; }
+
+    Action j = { .type = ACT_JOIN };
+    snprintf(j.u.name, sizeof j.u.name, "Alice");
+    CHECK(game_apply(g, &j) == MONO_OK, "Alice joins");
+    snprintf(j.u.name, sizeof j.u.name, "Bob");
+    CHECK(game_apply(g, &j) == MONO_OK, "Bob joins");
+    snprintf(j.u.name, sizeof j.u.name, "Carol");
+    CHECK(game_apply(g, &j) == MONO_OK, "Carol joins");
+    CHECK(g->active_count == 3, "joins update active_count");
+    CHECK(game_find_seat_by_name(g, "alice") == 0, "name hash ci lookup");
+    CHECK(game_find_seat_by_name(g, "BOB") == 1, "name hash upper lookup");
+    CHECK(game_find_seat_by_name(g, "nobody") == SEAT_NONE,
+          "name hash miss returns SEAT_NONE");
+
+    Action ren = { .type = ACT_RENAME, .player = 1 };
+    snprintf(ren.u.name, sizeof ren.u.name, "Bobby");
+    CHECK(game_apply(g, &ren) == MONO_OK, "rename applies");
+    CHECK(game_find_seat_by_name(g, "Bob") == SEAT_NONE,
+          "old name removed from hash");
+    CHECK(game_find_seat_by_name(g, "bobby") == 1, "new name in hash");
+    Action ren_dup = { .type = ACT_RENAME, .player = 2 };
+    snprintf(ren_dup.u.name, sizeof ren_dup.u.name, "ALICE");
+    CHECK(game_check(g, &ren_dup) == MONO_EILLEGAL,
+          "duplicate rename rejected via hash");
+
+    Action leave = { .type = ACT_LEAVE, .player = 1 };
+    CHECK(game_apply(g, &leave) == MONO_OK, "lobby leave applies");
+    CHECK(g->num_players == 2 && g->active_count == 2,
+          "lobby leave compacts and decrements active_count");
+    CHECK(game_find_seat_by_name(g, "Carol") == 1,
+          "name hash rebuilt after compaction");
+    CHECK(game_find_seat_by_name(g, "Bobby") == SEAT_NONE,
+          "left player absent from rebuilt hash");
+    snapshot_roundtrip(g);
+
+    Action start = { .type = ACT_START, .player = 0 };
+    CHECK(game_apply(g, &start) == MONO_OK, "game starts");
+    CHECK(g->active_count == 2, "start sets active_count");
+    Action bank = { .type = ACT_BANKRUPT, .player = 0 };
+    CHECK(game_apply(g, &bank) == MONO_OK, "voluntary bankruptcy applies");
+    CHECK(g->active_count == 1, "bankruptcy decrements active_count");
+    game_free(g);
+
+    // Auction pass/bankruptcy cache updates.
+    GameRules ar = game_rules_default();
+    ar.start_cash = 10;
+    Fixture f = make_fixture(3, &ar, 17);
+    g = f.game;
+    CHECK(g != NULL, "auction cache fixture allocates");
+    if (!g) { free_fixture(&f); board_free(b); return; }
+    int guard = 200;
+    while (g->phase != PH_AUCTION && guard-- > 0) {
+        Action a = { .player = g->current };
+        switch (g->phase) {
+        case PH_ROLL:     a.type = ACT_ROLL; break;
+        case PH_CARD:     a.type = ACT_CARD_ACK; break;
+        case PH_BUY:      a.type = ACT_DECLINE; break;
+        case PH_DEBT:     a.type = ACT_BANKRUPT; break;
+        case PH_END_TURN: a.type = ACT_END_TURN; break;
+        default: guard = 0; continue;
+        }
+        if (game_apply(g, &a) != MONO_OK) break;
+    }
+    CHECK(g->phase == PH_AUCTION, "auction reached for cache test");
+    if (g->phase == PH_AUCTION) {
+        CHECK(g->auction_rem == g->active_count,
+              "auction_rem initialised to active_count");
+        uint16_t first_turn = g->auction_turn;
+        Action pass = { .type = ACT_PASS_BID, .player = first_turn };
+        CHECK(game_apply(g, &pass) == MONO_OK, "auction pass applies");
+        CHECK(g->auction_rem == g->active_count - 1,
+              "pass decrements auction_rem");
+        snapshot_roundtrip(g);
+        if (g->phase == PH_AUCTION) {
+            uint16_t victim = SEAT_NONE;
+            for (uint16_t s = 0; s < g->num_players; s++)
+                if (s != first_turn && g->players[s].used &&
+                    !g->players[s].bankrupt && !g->auction_passed[s]) {
+                    victim = s;
+                    break;
+                }
+            if (victim != SEAT_NONE) {
+                int ac = g->active_count, ar2 = g->auction_rem;
+                Action bk = { .type = ACT_BANKRUPT, .player = victim };
+                CHECK(game_apply(g, &bk) == MONO_OK,
+                      "bankruptcy during auction applies");
+                CHECK(g->active_count == ac - 1,
+                      "auction bankruptcy decrements active_count");
+                CHECK(g->auction_rem == ar2 - 1,
+                      "auction bankruptcy decrements auction_rem");
+            }
+        }
+        snapshot_roundtrip(g);
+    }
+    free_fixture(&f);
+    board_free(b);
 }
 
 static void fuzz_seed(uint32_t seed, int players)
@@ -652,6 +833,22 @@ static void test_bot_ai(void)
           "bot rejects lopsided monopoly-completing trade");
     CHECK(game_apply(g, &act) == MONO_OK, "bot reject clears offer");
 
+    // Mortgaged property valuation: Royal Flush (sq 39, $400) mortgaged by
+    // seat 0 must not be valued at full price after paying $399; the bot
+    // would also owe the $220 unmortgage cost.
+    g->own[39].owner = 1;
+    g->own[39].mortgaged = 1;
+    uint16_t give_sq = 39;
+    Action moffer = { .type = ACT_TRADE_OFFER, .player = 0 };
+    moffer.u.trade.to = 1;
+    moffer.u.trade.cash = -399;
+    moffer.u.trade.num_give = 1;
+    moffer.u.trade.give = &give_sq;
+    CHECK(game_apply(g, &moffer) == MONO_OK, "mortgaged trade offer applies");
+    CHECK(bot_choose(g, 1, &act) && act.type == ACT_TRADE_REJECT,
+          "bot rejects overpriced mortgaged property trade");
+    CHECK(game_apply(g, &act) == MONO_OK, "bot reject clears mortgaged offer");
+
     // Full bot-vs-bot simulation: deterministic across two runs, no infinite loops
     Fixture a = make_fixture(4, &r, 99);
     Fixture b = make_fixture(4, &r, 99);
@@ -722,6 +919,228 @@ static void test_bot_ai(void)
     free_fixture(&f);
 }
 
+static void test_security_and_replay(void)
+{
+    GameRules r = game_rules_default();
+    MonoStatus err;
+
+    // Host dice outcome captured and replayed without consuming client RNG.
+    Fixture a = make_fixture(2, &r, 123);
+    GameState *g = a.game;
+    CHECK(g != NULL, "replay fixture allocates");
+    if (g) {
+        Action roll = { .type = ACT_ROLL, .player = 0 };
+        CHECK(game_apply(g, &roll) == MONO_OK, "host roll applies");
+        uint32_t outcome = game_capture_outcome(g);
+        CHECK(action_outcome_has_dice(outcome), "roll captures dice outcome");
+        int d0 = 0, d1 = 0;
+        action_outcome_get_dice(outcome, &d0, &d1);
+        CHECK(d0 == g->dice[0] && d1 == g->dice[1],
+              "captured dice match rolled dice");
+
+        Fixture b = make_fixture(2, &r, 123);
+        GameState *gb = b.game;
+        CHECK(gb != NULL, "replay fixture 2 allocates");
+        if (gb) {
+            gb->rng = 0x12345678u;
+            Action replay = roll;
+            replay.outcome = outcome;
+            CHECK(game_apply(gb, &replay) == MONO_OK, "replayed roll applies");
+            CHECK(gb->dice[0] == g->dice[0] && gb->dice[1] == g->dice[1],
+                  "replay uses host dice");
+            CHECK(gb->rng == 0x12345678u, "replay did not consume client rng");
+        }
+        free_fixture(&b);
+    }
+    free_fixture(&a);
+
+    // Card outcome replay with a different client deck order.
+    Fixture c = make_fixture(2, &r, 42);
+    GameState *gc = c.game;
+    CHECK(gc != NULL, "card fixture allocates");
+    if (gc) {
+        Action forced = { .type = ACT_ROLL, .player = 0,
+                          .outcome = action_outcome_dice(1, 1) };
+        CHECK(game_apply(gc, &forced) == MONO_OK,
+              "forced roll lands on card square");
+        uint32_t cout = game_capture_outcome(gc);
+        CHECK(action_outcome_has_card(cout), "card draw captured");
+        int cdeck = 0, cidx = 0;
+        action_outcome_get_card(cout, &cdeck, &cidx);
+        CHECK(cdeck == gc->card_deck && cidx == gc->card_index,
+              "captured card matches state");
+
+        Fixture d = make_fixture(2, &r, 42);
+        GameState *gd = d.game;
+        CHECK(gd != NULL, "card replay fixture allocates");
+        if (gd) {
+            gd->rng = 0xABCDEF01u;
+            for (int deck = 0; deck < DECK_COUNT; deck++) {
+                int n = gd->board->num_cards[deck];
+                for (int i = 0; i < n; i++)
+                    gd->deck_order[deck][i] = (uint32_t)(n - 1 - i);
+            }
+            Action replay = forced;
+            replay.outcome = cout;
+            CHECK(game_apply(gd, &replay) == MONO_OK, "card replay applies");
+            CHECK(gd->card_deck == gc->card_deck &&
+                  gd->card_index == gc->card_index,
+                  "replay uses host card");
+            CHECK(gd->deck_pos[gc->card_deck] == gc->deck_pos[gc->card_deck],
+                  "replay advances deck position identically");
+            CHECK(gd->rng == 0xABCDEF01u, "card replay did not consume rng");
+        }
+        free_fixture(&d);
+
+        // Redacted snapshot hides RNG/deck order; full snapshot keeps both.
+        uint8_t *full = NULL, *red = NULL;
+        size_t flen = 0, rlen = 0;
+        CHECK(snapshot_encode_alloc(gc, &full, &flen) == MONO_OK,
+              "full snapshot encodes");
+        CHECK(snapshot_encode_alloc_client(gc, &red, &rlen) == MONO_OK,
+              "client snapshot encodes");
+        CHECK(flen == rlen, "redacted snapshot keeps same wire size");
+        GameState *dfull = snapshot_read(gc->board, full, flen, &err);
+        GameState *dred = snapshot_read(gc->board, red, rlen, &err);
+        CHECK(dfull != NULL && dred != NULL, "both snapshots decode");
+        if (dfull) {
+            CHECK(dfull->rng == gc->rng, "full snapshot preserves rng");
+            int same = 1;
+            for (int deck = 0; deck < DECK_COUNT; deck++) {
+                int n = gc->board->num_cards[deck];
+                for (int i = 0; i < n; i++)
+                    if (dfull->deck_order[deck][i] != gc->deck_order[deck][i])
+                        same = 0;
+            }
+            CHECK(same, "full snapshot preserves deck order");
+            game_free(dfull);
+        }
+        if (dred) {
+            CHECK(dred->rng == 0, "redacted snapshot zeros rng");
+            int identity = 1;
+            for (int deck = 0; deck < DECK_COUNT; deck++) {
+                int n = gc->board->num_cards[deck];
+                for (int i = 0; i < n; i++)
+                    if (dred->deck_order[deck][i] != (uint32_t)i)
+                        identity = 0;
+            }
+            CHECK(identity, "redacted snapshot uses identity deck order");
+            game_free(dred);
+        }
+        free(full);
+        free(red);
+    }
+    free_fixture(&c);
+
+    // Malicious snapshot fields are rejected.
+    Fixture bad = make_fixture(2, &r, 7);
+    GameState *gx = bad.game;
+    CHECK(gx != NULL, "malicious snapshot fixture allocates");
+    if (gx) {
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        gx->card_deck = 191;
+        CHECK(snapshot_encode_alloc(gx, &buf, &len) == MONO_OK,
+              "encode bad card deck");
+        CHECK(snapshot_read(gx->board, buf, len, &err) == NULL,
+              "snapshot rejects out-of-range card_deck");
+        free(buf);
+        buf = NULL; len = 0;
+
+        gx->card_deck = 0;
+        gx->phase = PH_CARD;
+        gx->card_index = 60000;
+        CHECK(snapshot_encode_alloc(gx, &buf, &len) == MONO_OK,
+              "encode bad card index");
+        CHECK(snapshot_read(gx->board, buf, len, &err) == NULL,
+              "snapshot rejects out-of-range card_index");
+        free(buf);
+        buf = NULL; len = 0;
+
+        gx->card_index = 0;
+        gx->phase = PH_AUCTION;
+        gx->auction_sq = 100000;
+        CHECK(snapshot_encode_alloc(gx, &buf, &len) == MONO_OK,
+              "encode bad auction_sq");
+        CHECK(snapshot_read(gx->board, buf, len, &err) == NULL,
+              "snapshot rejects out-of-range auction_sq");
+        free(buf);
+    }
+    free_fixture(&bad);
+
+    // More than 64 total trades must still round-trip through snapshots.
+    Fixture tr = make_fixture(3, &r, 13);
+    GameState *gt = tr.game;
+    CHECK(gt != NULL, "trade snapshot fixture allocates");
+    if (gt) {
+        gt->phase = PH_END_TURN;
+        Action spam = {
+            .type = ACT_TRADE_OFFER, .player = 0,
+            .u.trade = { .to = 1, .cash = 1 },
+        };
+        int made = 0;
+        for (int i = 0; i < 64; i++) {
+            Action x = spam;
+            if (game_apply(gt, &x) == MONO_OK) made++;
+        }
+        CHECK(made == 64, "64 trades from first sender");
+        Action other = {
+            .type = ACT_TRADE_OFFER, .player = 2,
+            .u.trade = { .to = 1, .cash = 1 },
+        };
+        CHECK(game_apply(gt, &other) == MONO_OK, "65th trade from second sender");
+        CHECK(gt->num_trades == 65, "65 open trades total");
+        snapshot_roundtrip(gt);
+    }
+    free_fixture(&tr);
+
+    // Auction never selects the high bidder after a mid-auction bankruptcy.
+    Fixture au = make_fixture(3, &r, 11);
+    GameState *ga = au.game;
+    CHECK(ga != NULL, "auction fixture allocates");
+    if (ga) {
+        ga->phase = PH_AUCTION;
+        ga->auction_sq = 1;
+        ga->auction_high = SEAT_NONE;
+        ga->auction_turn = 0;
+        ga->auction_bid = 0;
+        ga->auction_rem = ga->active_count;
+        if (ga->auction_passed)
+            memset(ga->auction_passed, 0, ga->num_players);
+        Action b0 = { .type = ACT_BID, .player = 0, .a = 10 };
+        CHECK(game_apply(ga, &b0) == MONO_OK, "seat 0 bids");
+        CHECK(ga->auction_high == 0 && ga->auction_turn == 1,
+              "auction moves to seat 1");
+        Action bk1 = { .type = ACT_BANKRUPT, .player = 1 };
+        CHECK(game_apply(ga, &bk1) == MONO_OK, "seat 1 bankrupt during auction");
+        CHECK(ga->phase != PH_AUCTION ||
+              (ga->auction_turn != ga->auction_high && ga->auction_turn == 2),
+              "auction skips bankrupt seat and high bidder");
+        if (ga->phase == PH_AUCTION) {
+            Action b2 = { .type = ACT_BID, .player = 2, .a = 20 };
+            CHECK(game_apply(ga, &b2) == MONO_OK, "seat 2 bids");
+            CHECK(ga->auction_turn != ga->auction_high &&
+                  ga->auction_turn == 0, "auction moves to seat 0");
+            Action b0b = { .type = ACT_BID, .player = 0, .a = 30 };
+            CHECK(game_apply(ga, &b0b) == MONO_OK, "seat 0 bids again");
+            CHECK(ga->auction_turn != ga->auction_high &&
+                  ga->auction_turn == 2, "auction skips high bidder");
+            Action p2 = { .type = ACT_PASS_BID, .player = 2 };
+            CHECK(game_apply(ga, &p2) == MONO_OK, "seat 2 passes");
+        }
+    }
+    free_fixture(&au);
+
+    // Short protocol reads fail cleanly (zero-initialized reader buffers).
+    uint8_t short_body[2] = { 1, 0 };
+    ProtoMsg sm = { .type = MSG_HELLO, .body = short_body, .body_len = sizeof short_body };
+    uint16_t ver = 0;
+    char name[MONO_NAME_LEN];
+    uint64_t tok = 0;
+    CHECK(proto_read_hello(&sm, &ver, name, &tok) == MONO_EINVAL,
+          "short HELLO read rejected");
+}
+
 int main(void)
 {
     test_rent_rules();
@@ -731,6 +1150,8 @@ int main(void)
     test_auction_and_bankruptcy();
     test_determinism();
     test_scale();
+    test_derived_caches();
+    test_security_and_replay();
     test_bot_ai();
 
     if (failures) { printf("%d FAILURE(S)\n", failures); return 1; }

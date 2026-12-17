@@ -1,3 +1,7 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -7,6 +11,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../net/loop.h"
@@ -32,10 +37,14 @@ typedef struct {
     ConnState  state;
     int        fd;
     int        opened;
+    int        slot;            // index in NetServerImpl.conns
+    uint64_t   created_ms;
+    uint64_t   last_activity_ms;
 
     uint8_t   *base;
     size_t     cap;
     size_t     start, end;
+    size_t     hdr_scan;        // HTTP handshake header scan cursor
 
     // TCP framing
     uint8_t    hdr[4];
@@ -51,6 +60,13 @@ typedef struct {
     size_t     out_len, out_cap, out_sent;
 } Conn;
 
+typedef struct {
+    uint32_t id;   // 0 = empty, UINT32_MAX = tombstone
+    Conn    *c;
+} ConnSlot;
+
+#define PTR_TOMB ((void *)(uintptr_t)1)
+
 typedef struct NetServer {
     NetLoop         *loop;
     int              listen_fd;
@@ -58,11 +74,29 @@ typedef struct NetServer {
     ServerCallbacks  cbs;
     Conn           **conns;
     int              n_conns, cap_conns;
+    ConnSlot        *ht;
+    size_t           ht_cap, ht_used;
+    void           **ptr_ht;   // NULL = empty, PTR_TOMB = tombstone
+    size_t           ptr_cap, ptr_used;
     uint32_t         next_id;
+    size_t           mem_bytes;  // sum of conn read/write buffer capacities
+    uint64_t         next_sweep_ms;
 } NetServerImpl;
 
 #define MAX_CONNS   4096
-#define MAX_MSG     (8u * 1024u * 1024u)
+#define MAX_MSG     (1024u * 1024u)
+#define MAX_OUT_BUF (2u * 1024u * 1024u)
+#define MAX_TOTAL_BUF (64u * 1024u * 1024u)
+#define HANDSHAKE_TIMEOUT_MS 10000u
+#define IDLE_TIMEOUT_MS 60000u
+#define SWEEP_INTERVAL_MS 1000u
+
+static uint64_t server_now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 static int set_nonblock(int fd)
 {
@@ -82,8 +116,8 @@ static void compact(Conn *c)
     c->start = 0;
 }
 
-// Makes room for `need` more bytes. Returns 0 on OOM.
-static int reserve(Conn *c, size_t need)
+// Makes room for `need` more bytes. Returns 0 on OOM or memory budget hit.
+static int reserve(NetServerImpl *s, Conn *c, size_t need)
 {
     if (c->end + need <= c->cap) return 1;
     if (c->start > c->cap / 2) {
@@ -93,41 +127,186 @@ static int reserve(Conn *c, size_t need)
     size_t cap = c->cap ? c->cap : 8192;
     while (cap < c->end + need) cap *= 2;
     if (cap > MAX_MSG + 65536) return 0;    // hostile read flood
+    size_t delta = cap > c->cap ? cap - c->cap : 0;
+    if (delta > MAX_TOTAL_BUF ||
+        s->mem_bytes > MAX_TOTAL_BUF - delta)
+        return 0;
     uint8_t *p = realloc(c->base, cap);
     if (!p) return 0;
     c->base = p;
     c->cap = cap;
+    s->mem_bytes += delta;
     return 1;
 }
 
 static void consume(Conn *c, size_t n)
 {
     c->start += n;
-    if (c->start == c->end) c->start = c->end = 0;
+    c->hdr_scan = (c->hdr_scan > n) ? (c->hdr_scan - n) : 0;
+    if (c->start == c->end) { c->start = c->end = 0; c->hdr_scan = 0; }
 }
 
 // --- lookup / teardown ------------------------------------------------------
 
+static size_t id_hash(uint32_t id)
+{
+    id ^= id >> 16;
+    id *= 0x85ebca6bu;
+    id ^= id >> 13;
+    return (size_t)id;
+}
+
+static size_t ptr_hash(const void *p)
+{
+    uintptr_t v = (uintptr_t)p;
+    v ^= v >> 16;
+    v *= (uintptr_t)0x9e3779b1u;
+    v ^= v >> 13;
+    return (size_t)v;
+}
+
+static int ht_rehash(NetServerImpl *s, size_t new_cap)
+{
+    ConnSlot *nt = calloc(new_cap, sizeof *nt);
+    if (!nt) return 0;
+    size_t mask = new_cap - 1;
+    for (int i = 0; i < s->n_conns; i++) {
+        Conn *c = s->conns[i];
+        size_t idx = id_hash(c->id) & mask;
+        while (nt[idx].id != 0) idx = (idx + 1) & mask;
+        nt[idx].id = c->id;
+        nt[idx].c = c;
+    }
+    free(s->ht);
+    s->ht = nt;
+    s->ht_cap = new_cap;
+    s->ht_used = (size_t)s->n_conns;
+    return 1;
+}
+
+static int ptr_rehash(NetServerImpl *s, size_t new_cap)
+{
+    void **nt = calloc(new_cap, sizeof *nt);
+    if (!nt) return 0;
+    size_t mask = new_cap - 1;
+    for (int i = 0; i < s->n_conns; i++) {
+        size_t idx = ptr_hash(s->conns[i]) & mask;
+        while (nt[idx] != NULL) idx = (idx + 1) & mask;
+        nt[idx] = s->conns[i];
+    }
+    free(s->ptr_ht);
+    s->ptr_ht = nt;
+    s->ptr_cap = new_cap;
+    s->ptr_used = (size_t)s->n_conns;
+    return 1;
+}
+
+static int ht_insert(NetServerImpl *s, Conn *c)
+{
+    if (s->ht_cap == 0 || (s->ht_used + 1) * 10 >= s->ht_cap * 7) {
+        size_t cap = s->ht_cap ? s->ht_cap : 64;
+        while (cap < (size_t)s->n_conns * 2 + 32) cap *= 2;
+        if (!ht_rehash(s, cap)) return 0;
+    }
+    if (s->ptr_cap == 0 || (s->ptr_used + 1) * 10 >= s->ptr_cap * 7) {
+        size_t cap = s->ptr_cap ? s->ptr_cap : 64;
+        while (cap < (size_t)s->n_conns * 2 + 32) cap *= 2;
+        if (!ptr_rehash(s, cap)) return 0;
+    }
+
+    size_t mask = s->ht_cap - 1, idx = id_hash(c->id) & mask, tomb = (size_t)-1;
+    for (;;) {
+        uint32_t k = s->ht[idx].id;
+        if (k == 0) {
+            size_t put = (tomb != (size_t)-1) ? tomb : idx;
+            if (s->ht[put].id == 0) s->ht_used++;
+            s->ht[put].id = c->id;
+            s->ht[put].c = c;
+            break;
+        }
+        if (k == UINT32_MAX && tomb == (size_t)-1) tomb = idx;
+        idx = (idx + 1) & mask;
+    }
+
+    size_t pmask = s->ptr_cap - 1, pidx = ptr_hash(c) & pmask;
+    size_t ptomb = (size_t)-1;
+    for (;;) {
+        void *k = s->ptr_ht[pidx];
+        if (k == NULL) {
+            size_t put = (ptomb != (size_t)-1) ? ptomb : pidx;
+            if (s->ptr_ht[put] == NULL) s->ptr_used++;
+            s->ptr_ht[put] = c;
+            break;
+        }
+        if (k == PTR_TOMB && ptomb == (size_t)-1) ptomb = pidx;
+        pidx = (pidx + 1) & pmask;
+    }
+    return 1;
+}
+
+static void ht_remove(NetServerImpl *s, Conn *c, uint32_t id)
+{
+    if (s->ht_cap) {
+        size_t mask = s->ht_cap - 1, idx = id_hash(id) & mask;
+        for (;;) {
+            uint32_t k = s->ht[idx].id;
+            if (k == 0) break;
+            if (k == id) { s->ht[idx].id = UINT32_MAX; s->ht[idx].c = NULL; break; }
+            idx = (idx + 1) & mask;
+        }
+    }
+    if (s->ptr_cap) {
+        size_t pmask = s->ptr_cap - 1, pidx = ptr_hash(c) & pmask;
+        for (;;) {
+            void *k = s->ptr_ht[pidx];
+            if (k == NULL) break;
+            if (k == c) { s->ptr_ht[pidx] = PTR_TOMB; break; }
+            pidx = (pidx + 1) & pmask;
+        }
+    }
+}
+
 static Conn *find_conn(NetServerImpl *s, uint32_t id)
 {
-    for (int i = 0; i < s->n_conns; i++)
-        if (s->conns[i]->id == id) return s->conns[i];
-    return NULL;
+    if (!s || !s->ht_cap || id == 0 || id == UINT32_MAX) return NULL;
+    size_t mask = s->ht_cap - 1, idx = id_hash(id) & mask;
+    for (;;) {
+        uint32_t k = s->ht[idx].id;
+        if (k == 0) return NULL;
+        if (k == id) return s->ht[idx].c;
+        idx = (idx + 1) & mask;
+    }
+}
+
+static int conn_alive(const NetServerImpl *s, const Conn *c)
+{
+    // Never dereferences c: hashes the pointer address only.
+    if (!s || !s->ptr_cap || !c || c == PTR_TOMB) return 0;
+    size_t pmask = s->ptr_cap - 1, pidx = ptr_hash(c) & pmask;
+    for (;;) {
+        const void *k = s->ptr_ht[pidx];
+        if (k == NULL) return 0;
+        if (k == c) return 1;
+        pidx = (pidx + 1) & pmask;
+    }
 }
 
 static void drop_conn(NetServerImpl *s, Conn *c, int notify)
 {
-    for (int i = 0; i < s->n_conns; i++)
-        if (s->conns[i] == c) {
-            s->conns[i] = s->conns[s->n_conns - 1];
-            s->n_conns--;
-            break;
-        }
+    int slot = c->slot;
+    if (slot >= 0 && slot < s->n_conns && s->conns[slot] == c) {
+        Conn *last = s->conns[--s->n_conns];
+        s->conns[slot] = last;
+        last->slot = slot;
+    }
+    ht_remove(s, c, c->id);
     net_loop_del(s->loop, c->fd);
     close(c->fd);
     ws_parser_free(&c->ws);
     if (notify && c->opened && s->cbs.on_close)
         s->cbs.on_close(s->cbs.ctx, c->id);
+    size_t held = c->cap + c->out_cap;
+    s->mem_bytes = s->mem_bytes > held ? s->mem_bytes - held : 0;
     free(c->base);
     free(c->out);
     free(c);
@@ -135,15 +314,26 @@ static void drop_conn(NetServerImpl *s, Conn *c, int notify)
 
 // --- output -----------------------------------------------------------------
 
-static int out_reserve(Conn *c, size_t need)
+static int out_reserve(NetServerImpl *s, Conn *c, size_t need)
 {
+    if (need > MAX_OUT_BUF || c->out_len > MAX_OUT_BUF - need) return 0;
     if (c->out_len + need <= c->out_cap) return 1;
+    size_t target = c->out_len + need;
     size_t cap = c->out_cap ? c->out_cap : 4096;
-    while (cap < c->out_len + need) cap *= 2;
+    while (cap < target) {
+        if (cap > MAX_OUT_BUF / 2) { cap = MAX_OUT_BUF; break; }
+        cap *= 2;
+    }
+    if (cap > MAX_OUT_BUF) cap = MAX_OUT_BUF;
+    if (cap < target) return 0;
+    size_t delta = cap > c->out_cap ? cap - c->out_cap : 0;
+    if (delta > MAX_TOTAL_BUF || s->mem_bytes > MAX_TOTAL_BUF - delta)
+        return 0;
     uint8_t *p = realloc(c->out, cap);
     if (!p) return 0;
     c->out = p;
     c->out_cap = cap;
+    s->mem_bytes += delta;
     return 1;
 }
 
@@ -156,6 +346,7 @@ static void flush_out(NetServerImpl *s, Conn *c)
                          MSG_NOSIGNAL);
         if (n > 0) {
             c->out_sent += (size_t)n;
+            c->last_activity_ms = server_now_ms();
             continue;
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -176,7 +367,7 @@ static void flush_out(NetServerImpl *s, Conn *c)
 static void queue_frame(NetServerImpl *s, Conn *c, const void *data, size_t len)
 {
     size_t flen = ws_frame_header_len(len) + len;
-    if (!out_reserve(c, flen)) { drop_conn(s, c, 1); return; }
+    if (!out_reserve(s, c, flen)) { drop_conn(s, c, 1); return; }
     size_t n = ws_frame_encode(WS_OPCODE_BINARY, data, len,
                                c->out + c->out_len, flen);
     if (!n) { drop_conn(s, c, 1); return; }
@@ -193,7 +384,7 @@ void net_server_send(NetServer *srv, uint32_t conn, const void *data, size_t len
     if (c->state == CS_WS_OPEN) {
         queue_frame(s, c, data, len);
     } else if (c->state == CS_TCP_OPEN) {
-        if (!out_reserve(c, 4 + len)) { drop_conn(s, c, 1); return; }
+        if (!out_reserve(s, c, 4 + len)) { drop_conn(s, c, 1); return; }
         uint8_t *o = c->out + c->out_len;
         o[0] = (uint8_t)len;
         o[1] = (uint8_t)(len >> 8);
@@ -217,7 +408,7 @@ void net_server_kick(NetServer *srv, uint32_t conn)
         // best-effort close frame before dropping
         static const uint8_t empty[0];
         size_t flen = ws_frame_header_len(0);
-        if (out_reserve(c, flen)) {
+        if (out_reserve(s, c, flen)) {
             size_t n = ws_frame_encode(WS_OPCODE_CLOSE, empty, 0,
                                        c->out + c->out_len, flen);
             if (n) c->out_len += n;
@@ -243,7 +434,7 @@ static void feed_tcp(NetServerImpl *s, Conn *c)
         if (c->in_header) {
             size_t need = 4 - c->hdr_got;
             size_t take = need < unread(c) ? need : unread(c);
-            memcpy(c->hdr + c->hdr_got, unread_ptr(c), take);
+            if (take) memcpy(c->hdr + c->hdr_got, unread_ptr(c), take);
             c->hdr_got += take;
             consume(c, take);
             if (c->hdr_got < 4) return;
@@ -255,16 +446,18 @@ static void feed_tcp(NetServerImpl *s, Conn *c)
             if (c->msg_need == 0) { c->in_header = 1; continue; }
         }
         if (unread(c) < c->msg_need) return;
-        deliver(s, c, unread_ptr(c), c->msg_need);
-        consume(c, c->msg_need);
+        size_t need = c->msg_need;
+        uint32_t id = c->id;
+        deliver(s, c, unread_ptr(c), need);
+        c = find_conn(s, id);
+        if (!c) return;                     // a message handler dropped us
+        consume(c, need);
         c->in_header = 1;
-        if (!find_conn(s, c->id)) return;   // a message handler dropped us
-        c = find_conn(s, c->id);
     }
 }
 
 // WebSocket parser callback
-static void ws_msg(void *ctx, uint8_t opcode, const uint8_t *data, size_t len)
+static int ws_msg(void *ctx, uint8_t opcode, const uint8_t *data, size_t len)
 {
     Conn *c = ctx;
     NetServerImpl *s = (NetServerImpl *)c->srv;
@@ -273,10 +466,10 @@ static void ws_msg(void *ctx, uint8_t opcode, const uint8_t *data, size_t len)
     case WS_OPCODE_BINARY:
     case WS_OPCODE_TEXT:
         deliver(s, c, data, len);
-        break;
+        return conn_alive(s, c) ? 1 : 0;
     case WS_OPCODE_PING: {
         size_t flen = ws_frame_header_len(len) + len;
-        if (flen <= 256 && out_reserve(c, flen)) {
+        if (flen <= 256 && out_reserve(s, c, flen)) {
             size_t n = ws_frame_encode(WS_OPCODE_PONG, data, len,
                                        c->out + c->out_len, flen);
             if (n) c->out_len += n;
@@ -289,15 +482,19 @@ static void ws_msg(void *ctx, uint8_t opcode, const uint8_t *data, size_t len)
     default:
         break;
     }
+    return 1;
 }
 
 static void feed_ws_open(NetServerImpl *s, Conn *c)
 {
+    uint32_t id = c->id;
     int used = ws_parser_feed(&c->ws, unread_ptr(c), unread(c), ws_msg, c);
     if (used < 0) {
         drop_conn(s, c, 1);
         return;
     }
+    c = find_conn(s, id);
+    if (!c) return;                         // a message handler dropped us
     consume(c, (size_t)used);
     if (c->state == CS_CLOSING && find_conn(s, c->id)) {
         net_server_kick((NetServer *)s, c->id);
@@ -347,9 +544,9 @@ static int send_http_file(NetServerImpl *s, Conn *c, const char *path,
                         "Cache-Control: no-cache\r\n"
                         "Connection: close\r\n\r\n",
                         ctype, blen);
-    if (hlen <= 0 || !out_reserve(c, (size_t)hlen + blen)) {
+    if (hlen <= 0 || !out_reserve(s, c, (size_t)hlen + blen)) {
         fclose(fp);
-        return 0;
+        return -1;
     }
     memcpy(c->out + c->out_len, hdr, (size_t)hlen);
     c->out_len += (size_t)hlen;
@@ -378,7 +575,7 @@ static void send_http_404(NetServerImpl *s, Conn *c)
                         "Content-Length: %zu\r\n"
                         "Connection: close\r\n\r\n",
                         sizeof(msg) - 1);
-    if (hlen > 0 && out_reserve(c, (size_t)hlen + sizeof(msg) - 1)) {
+    if (hlen > 0 && out_reserve(s, c, (size_t)hlen + sizeof(msg) - 1)) {
         memcpy(c->out + c->out_len, hdr, (size_t)hlen);
         c->out_len += (size_t)hlen;
         memcpy(c->out + c->out_len, msg, sizeof(msg) - 1);
@@ -404,8 +601,9 @@ static void handle_http_get(NetServerImpl *s, Conn *c, const char *url)
 
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         if (strcmp(url, routes[i].url) == 0) {
-            if (send_http_file(s, c, routes[i].file, routes[i].ctype))
-                return;
+            int r = send_http_file(s, c, routes[i].file, routes[i].ctype);
+            if (r > 0) return;
+            if (r < 0) { drop_conn(s, c, 1); return; }
             break;
         }
     }
@@ -417,7 +615,8 @@ static void feed_ws_handshake(NetServerImpl *s, Conn *c)
     if (unread(c) >= 4) {
         const uint8_t *p = unread_ptr(c);
         size_t n = unread(c);
-        for (size_t i = 0; i + 4 <= n; i++)
+        size_t start_i = c->hdr_scan >= 3 ? c->hdr_scan - 3 : 0;
+        for (size_t i = start_i; i + 4 <= n; i++)
             if (p[i] == '\r' && p[i+1] == '\n' && p[i+2] == '\r' && p[i+3] == '\n') {
                 char accept[29];
                 if (!ws_accept_key((const char *)p, i + 4, accept)) {
@@ -445,7 +644,7 @@ static void feed_ws_handshake(NetServerImpl *s, Conn *c)
                 }
                 char resp[256];
                 int rn = ws_handshake_response(accept, resp, sizeof resp);
-                if (rn <= 0 || !out_reserve(c, (size_t)rn)) {
+                if (rn <= 0 || !out_reserve(s, c, (size_t)rn)) {
                     drop_conn(s, c, 1);
                     return;
                 }
@@ -454,16 +653,22 @@ static void feed_ws_handshake(NetServerImpl *s, Conn *c)
                 consume(c, i + 4);
 
                 ws_parser_init(&c->ws);
+                c->ws.mem_used = &s->mem_bytes;
+                c->ws.mem_limit = MAX_TOTAL_BUF;
                 c->state = CS_WS_OPEN;
                 c->opened = 1;
                 // note: c->ws was initialized; parser reinit is safe here
-                if (s->cbs.on_open) s->cbs.on_open(s->cbs.ctx, c->id);
-                if (!find_conn(s, c->id)) return;   // on_open dropped us
+                uint32_t id = c->id;
+                if (s->cbs.on_open) s->cbs.on_open(s->cbs.ctx, id);
+                c = find_conn(s, id);
+                if (!c) return;                     // on_open dropped us
                 flush_out(s, c);
-                if (!find_conn(s, c->id)) return;
+                c = find_conn(s, id);
+                if (!c) return;                     // flush dropped us
                 if (unread(c)) feed_ws_open(s, c);
                 return;
             }
+        c->hdr_scan = n;
     }
     if (unread(c) > 16384) drop_conn(s, c, 1);   // header flood
 }
@@ -478,7 +683,8 @@ static void conn_readable(NetServerImpl *s, Conn *c)
         drop_conn(s, c, 1);
         return;
     }
-    if (!reserve(c, (size_t)n)) { drop_conn(s, c, 1); return; }
+    c->last_activity_ms = server_now_ms();
+    if (!reserve(s, c, (size_t)n)) { drop_conn(s, c, 1); return; }
     memcpy(c->base + c->end, tmp, (size_t)n);
     c->end += (size_t)n;
 
@@ -510,11 +716,14 @@ static void accept_new(NetServerImpl *s)
 
         Conn *c = calloc(1, sizeof *c);
         if (!c) { close(fd); continue; }
-        c->id = ++s->next_id;
+        do { s->next_id++; } while (s->next_id == 0 || s->next_id == UINT32_MAX);
+        c->id = s->next_id;
         c->fd = fd;
         c->state = CS_DETECTING;
         c->in_header = 1;
         c->srv = (NetServer *)s;
+        c->created_ms = server_now_ms();
+        c->last_activity_ms = c->created_ms;
 
         if (s->n_conns == s->cap_conns) {
             int cap = s->cap_conns ? s->cap_conns * 2 : 32;
@@ -523,6 +732,8 @@ static void accept_new(NetServerImpl *s)
             s->conns = p;
             s->cap_conns = cap;
         }
+        if (!ht_insert(s, c)) { free(c); close(fd); continue; }
+        c->slot = s->n_conns;
         s->conns[s->n_conns++] = c;
         net_loop_add(s->loop, fd, NET_READ, c);
     }
@@ -660,6 +871,8 @@ void net_server_destroy(NetServer *srv)
     }
     net_loop_destroy(s->loop);
     free(s->conns);
+    free(s->ht);
+    free(s->ptr_ht);
     free(s);
 }
 
@@ -672,15 +885,33 @@ int net_server_poll(NetServer *s, int timeout_ms)
     int n = net_loop_wait(srv->loop, evs, 64, timeout_ms);
     if (n < 0) return -1;
 
+    uint64_t now = server_now_ms();
+    if (now >= srv->next_sweep_ms) {
+        srv->next_sweep_ms = now + SWEEP_INTERVAL_MS;
+        for (int i = srv->n_conns - 1; i >= 0; i--) {
+            Conn *c = srv->conns[i];
+            int handshaking = (c->state == CS_DETECTING ||
+                               c->state == CS_WS_HANDSHAKE);
+            if (handshaking && now > c->created_ms &&
+                now - c->created_ms > HANDSHAKE_TIMEOUT_MS) {
+                drop_conn(srv, c, 1);
+            } else if (!handshaking && now > c->last_activity_ms &&
+                       now - c->last_activity_ms > IDLE_TIMEOUT_MS) {
+                drop_conn(srv, c, 1);
+            }
+        }
+    }
+
     for (int i = 0; i < n; i++) {
         if (evs[i].udata == srv) {
             accept_new(srv);
         } else {
             Conn *c = evs[i].udata;
-            // stale events after a drop are filtered by the id lookup
-            if (!find_conn(srv, c->id) || c->fd != evs[i].fd) continue;
+            // stale events after a drop are filtered by pointer membership
+            if (!conn_alive(srv, c) || c->fd != evs[i].fd) continue;
             if (evs[i].events & NET_READ) conn_readable(srv, c);
-            if (find_conn(srv, c->id) && c->fd == evs[i].fd &&
+            if (!conn_alive(srv, c)) continue;
+            if (c->fd == evs[i].fd &&
                 (evs[i].events & (NET_WRITE | NET_ERR)) &&
                 (c->out_sent < c->out_len || evs[i].events & NET_ERR))
                 flush_out(srv, c);
@@ -705,4 +936,12 @@ int net_server_conn_count(const NetServer *s)
 {
     NetServerImpl *srv = (NetServerImpl *)s;
     return srv ? srv->n_conns : 0;
+}
+
+int net_server_conn_out_pending(NetServer *srv, uint32_t conn)
+{
+    NetServerImpl *s = (NetServerImpl *)srv;
+    if (!s) return 0;
+    Conn *c = find_conn(s, conn);
+    return (c && c->out_sent < c->out_len) ? 1 : 0;
 }

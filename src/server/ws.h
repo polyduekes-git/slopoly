@@ -16,7 +16,7 @@
 #define WS_OPCODE_PING   0x9
 #define WS_OPCODE_PONG   0xA
 
-#define WS_MAX_MESSAGE (8u * 1024u * 1024u)
+#define WS_MAX_MESSAGE (1024u * 1024u)
 
 // Computes the Sec-WebSocket-Accept value for a complete HTTP request.
 // Returns 1 if the request carries a Sec-WebSocket-Key, 0 otherwise.
@@ -35,8 +35,9 @@ size_t ws_frame_encode(uint8_t opcode, const uint8_t *payload, size_t len,
 
 // --- incremental parser -----------------------------------------------------
 
-typedef void (*ws_msg_cb)(void *ctx, uint8_t opcode, const uint8_t *data,
-                          size_t len);
+// Return 0 to abort parsing (e.g. the connection was dropped by the handler).
+typedef int (*ws_msg_cb)(void *ctx, uint8_t opcode, const uint8_t *data,
+                         size_t len);
 
 typedef struct {
     uint8_t  state;
@@ -54,6 +55,8 @@ typedef struct {
     uint8_t  ctl[128];      // control-frame payload (<=125 bytes)
     size_t   ctl_len;
     int      error;
+    size_t  *mem_used;      // optional global buffer budget
+    size_t   mem_limit;
 } WsParser;
 
 void ws_parser_init(WsParser *p);

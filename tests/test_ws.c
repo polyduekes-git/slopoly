@@ -32,14 +32,15 @@ typedef struct {
     int n;
 } Collected;
 
-static void collect(void *ctx, uint8_t opcode, const uint8_t *data, size_t len)
+static int collect(void *ctx, uint8_t opcode, const uint8_t *data, size_t len)
 {
     Collected *c = ctx;
-    if (c->n >= 8 || len >= 64) return;
+    if (c->n >= 8 || len >= 64) return 1;
     memcpy(c->msgs[c->n], data, len);
     c->msgs[c->n][len] = 0;
     c->ops[c->n] = opcode;
     c->n++;
+    return 1;
 }
 
 static void test_handshake(void)

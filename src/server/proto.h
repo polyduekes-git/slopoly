@@ -15,7 +15,7 @@
 #include "../common/mono.h"
 #include "../game/rules.h"
 
-#define PROTO_VERSION 1
+#define PROTO_VERSION 2
 
 #define MSG_HELLO     1
 #define MSG_ACTION    2

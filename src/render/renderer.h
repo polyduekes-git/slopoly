@@ -69,6 +69,9 @@ typedef struct {
     int     board_sel;        // index into board_names
     int     board_count;      // 1 (Classic) + files found by main.c
     char    board_names[MENU_MAX_BOARDS][40];
+    int     max_players;      // host lobby player cap (min 2, default 8)
+    char    max_players_text[8];
+    int     max_players_focus;
     int     connecting;       // 1 while waiting for client handshake
     char    status_msg[128];
 } RendererMenuState;

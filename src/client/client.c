@@ -275,11 +275,12 @@ static void fail(NetClient *c)
 
 static void feed(NetClient *c)
 {
+    if (unread(c) == 0) return;
     for (;;) {
         if (c->in_header) {
             size_t need = 4 - c->hdr_got;
             size_t take = need < unread(c) ? need : unread(c);
-            memcpy(c->hdr + c->hdr_got, unread_ptr(c), take);
+            if (take) memcpy(c->hdr + c->hdr_got, unread_ptr(c), take);
             c->hdr_got += take;
             consume(c, take);
             if (c->hdr_got < 4) return;

@@ -7,7 +7,8 @@
 // Protocol ceiling: seats travel as uint16 on the wire (65535 reserved for
 // SEAT_NONE). This is not a game-design limit.
 #define MAX_SEATS 65534
-#define MAX_TRADES 64
+
+static int count_trades_from(const GameState *g, uint16_t seat);
 
 // --- small helpers ----------------------------------------------------------
 
@@ -56,6 +57,66 @@ static void ev_cash(GameState *g, uint16_t seat, int32_t delta)
     ev(g, EV_CASH, seat, 0, delta);
 }
 
+static void replay_load(GameState *g, uint32_t outcome)
+{
+    g->replay_has_dice = 0;
+    g->replay_dice[0] = 0;
+    g->replay_dice[1] = 0;
+    g->replay_has_card = 0;
+    g->replay_card_deck = 0;
+    g->replay_card_index = 0;
+    if (!outcome) return;
+    if (action_outcome_has_dice(outcome)) {
+        int d0 = 0, d1 = 0;
+        action_outcome_get_dice(outcome, &d0, &d1);
+        if (d0 >= 1 && d0 <= 6 && d1 >= 1 && d1 <= 6) {
+            g->replay_has_dice = 1;
+            g->replay_dice[0] = (uint8_t)d0;
+            g->replay_dice[1] = (uint8_t)d1;
+        }
+    }
+    if (action_outcome_has_card(outcome)) {
+        int deck = 0, idx = 0;
+        action_outcome_get_card(outcome, &deck, &idx);
+        if (deck >= 0 && deck < DECK_COUNT && idx >= 0 && idx <= 0xFFFF) {
+            g->replay_has_card = 1;
+            g->replay_card_deck = (uint8_t)deck;
+            g->replay_card_index = (uint16_t)idx;
+        }
+    }
+}
+
+static void replay_clear(GameState *g)
+{
+    g->replay_has_dice = 0;
+    g->replay_has_card = 0;
+}
+
+uint32_t game_capture_outcome(const GameState *g)
+{
+    if (!g) return 0;
+    int have_dice = 0, d0 = 0, d1 = 0;
+    int have_card = 0, deck = 0, idx = 0;
+    for (int i = 0; i < g->num_events; i++) {
+        const Event *e = &g->events[i];
+        if (e->type == EV_DICE) {
+            d0 = (int)(e->value & 0xFF);
+            d1 = (int)((e->value >> 8) & 0xFF);
+            have_dice = 1;
+        } else if (e->type == EV_CARD) {
+            deck = (int)e->other;
+            idx = e->value;
+            have_card = 1;
+        }
+    }
+    uint32_t out = 0;
+    if (have_dice && d0 >= 1 && d0 <= 6 && d1 >= 1 && d1 <= 6)
+        out = action_outcome_merge(out, action_outcome_dice(d0, d1));
+    if (have_card && deck >= 0 && deck < DECK_COUNT && idx >= 0 && idx <= 0xFFFF)
+        out = action_outcome_merge(out, action_outcome_card(deck, idx));
+    return out;
+}
+
 // --- dictionary data --------------------------------------------------------
 
 GameRules game_rules_default(void)
@@ -100,6 +161,7 @@ static void free_state(GameState *g)
     free(g->players);
     free(g->own);
     free(g->auction_passed);
+    free(g->name_ht);
     free(g->deck_order[0]);
     free(g->deck_order[1]);
     clear_all_trades(g);
@@ -190,10 +252,7 @@ static int ensure_seats(GameState *g, uint16_t need)
 
 int game_active_count(const GameState *g)
 {
-    int n = 0;
-    for (uint16_t s = 0; s < g->num_players; s++)
-        if (seat_active(g, s)) n++;
-    return n;
+    return g ? (int)g->active_count : 0;
 }
 
 uint16_t game_next_active(const GameState *g, uint16_t seat)
@@ -231,7 +290,7 @@ int game_rent(const GameState *g, int sq, int dice_total)
     if (sq < 0 || sq >= g->board->num_squares) return 0;
     const SquareDef *q = &g->board->sq[sq];
     const Ownership *o = &g->own[sq];
-    if (o->owner == OWNER_NONE) return 0;
+    if (o->owner == OWNER_NONE || o->mortgaged) return 0;
     uint16_t owner = o->owner - 1;
 
     switch (q->type) {
@@ -351,6 +410,16 @@ int game_can_mortgage(const GameState *g, uint16_t seat, int sq)
     const SquareDef *q = &g->board->sq[sq];
     const Ownership *o = &g->own[sq];
     if (o->owner != seat + 1 || o->mortgaged || o->houses) return 0;
+    if (q->type == SQ_PROPERTY && group_has_houses(g, q->group)) return 0;
+    return 1;
+}
+
+int game_can_trade_property(const GameState *g, int sq)
+{
+    if (!g || !g->board || sq < 0 || sq >= g->board->num_squares) return 0;
+    if (!sq_is_ownable(g->board, sq)) return 0;
+    const SquareDef *q = &g->board->sq[sq];
+    if (g->own[sq].houses) return 0;
     if (q->type == SQ_PROPERTY && group_has_houses(g, q->group)) return 0;
     return 1;
 }
@@ -572,6 +641,9 @@ static void declare_bankrupt(GameState *g, uint16_t seat)
     const Board *b = gg->board;
     int was_debtor = (gg->phase == PH_DEBT && gg->debtor == seat);
     uint16_t cred = was_debtor ? gg->creditor : SEAT_NONE;
+    int was_active = seat_active(gg, seat);
+    int was_auction_passed = (gg->phase == PH_AUCTION && gg->auction_passed &&
+                              gg->auction_passed[seat]);
     int32_t salvage = 0;
 
     for (int sq = 0; sq < b->num_squares; sq++) {
@@ -604,6 +676,15 @@ static void declare_bankrupt(GameState *g, uint16_t seat)
     p->jail_cards = 0;
     p->bankrupt = 1;
     p->in_jail = 0;
+    if (was_active) {
+        if (gg->active_count > 0) gg->active_count--;
+        if (gg->phase == PH_AUCTION) {
+            if (!was_auction_passed && gg->auction_rem > 0)
+                gg->auction_rem--;
+        } else {
+            gg->auction_rem = gg->active_count;
+        }
+    }
     if (was_debtor) {
         gg->debt = 0;
         gg->debt_each = 0;
@@ -613,6 +694,7 @@ static void declare_bankrupt(GameState *g, uint16_t seat)
     ev(gg, EV_BANKRUPT, seat, cred, cash + salvage);
 
     check_game_over(gg);
+    if (gg->phase != PH_AUCTION) gg->auction_rem = gg->active_count;
     if (gg->phase == PH_GAME_OVER) return;
 
     if (gg->phase == PH_AUCTION) {
@@ -667,6 +749,10 @@ static void resolve_landing(GameState *g, uint16_t seat, int dice_total)
             return;
         }
         if (o->owner == seat + 1) {
+            g->phase = PH_END_TURN;
+            return;
+        }
+        if (o->mortgaged) {
             g->phase = PH_END_TURN;
             return;
         }
@@ -725,17 +811,15 @@ static void resolve_landing(GameState *g, uint16_t seat, int dice_total)
 
 static int auction_remaining(const GameState *g)
 {
-    int n = 0;
-    for (uint16_t s = 0; s < g->num_players; s++)
-        if (seat_active(g, s) && !g->auction_passed[s]) n++;
-    return n;
+    return g ? (int)g->auction_rem : 0;
 }
 
 static void auction_next_turn(GameState *g)
 {
-    for (uint16_t i = 1; i <= g->num_players; i++) {
+    for (uint16_t i = 1; i < g->num_players; i++) {
         uint16_t s = (uint16_t)((g->auction_turn + i) % g->num_players);
-        if (seat_active(g, s) && !g->auction_passed[s]) {
+        if (seat_active(g, s) && !g->auction_passed[s] &&
+            s != g->auction_high) {
             g->auction_turn = s;
             return;
         }
@@ -755,6 +839,7 @@ static void auction_finish(GameState *g)
         ev(g, EV_AUCTION_WON, g->auction_high, (uint16_t)g->auction_sq, g->auction_bid);
     }
     g->auction_high = SEAT_NONE;
+    g->auction_rem = g->active_count;
     if (g->current < g->num_players && seat_active(g, g->current))
         g->phase = PH_END_TURN;
     else
@@ -767,6 +852,7 @@ static void start_auction(GameState *g, int sq)
     g->auction_high = SEAT_NONE;
     g->auction_bid = 0;
     if (g->auction_passed) memset(g->auction_passed, 0, g->num_players);
+    g->auction_rem = g->active_count;
     g->auction_turn = game_next_active(g, g->current);
     if (g->auction_turn == SEAT_NONE) g->auction_turn = g->current;
     g->phase = PH_AUCTION;
@@ -777,13 +863,37 @@ static void start_auction(GameState *g, int sq)
 
 static void draw_card(GameState *g, uint8_t deck)
 {
-    int n = g->board->num_cards[deck];
-    if (n <= 0) {
+    if (!g->board || deck >= DECK_COUNT) {
         g->phase = PH_END_TURN;
         return;
     }
-    uint16_t idx = (uint16_t)g->deck_order[deck][g->deck_pos[deck]];
-    g->deck_pos[deck] = (uint16_t)((g->deck_pos[deck] + 1) % n);
+    int n = g->board->num_cards[deck];
+    if (n <= 0 || !g->deck_order[deck]) {
+        g->phase = PH_END_TURN;
+        return;
+    }
+    int cur = (int)g->deck_pos[deck];
+    if (cur < 0 || cur >= n) cur = 0;
+    uint16_t idx = 0;
+    int have = 0;
+    if (g->replay_has_card) {
+        int rdeck = g->replay_card_deck;
+        int ridx = g->replay_card_index;
+        g->replay_has_card = 0;
+        if (rdeck == (int)deck && ridx >= 0 && ridx < n) {
+            idx = (uint16_t)ridx;
+            have = 1;
+        }
+    }
+    if (!have) {
+        uint32_t raw = g->deck_order[deck][cur];
+        if (raw >= (uint32_t)n) {
+            g->phase = PH_END_TURN;
+            return;
+        }
+        idx = (uint16_t)raw;
+    }
+    g->deck_pos[deck] = (uint16_t)((cur + 1) % n);
     g->card_deck = deck;
     g->card_index = idx;
     g->phase = PH_CARD;
@@ -928,11 +1038,23 @@ static void apply_card(GameState *g)
 
 // --- rolling ----------------------------------------------------------------
 
+static void take_dice(GameState *g, int *d0, int *d1)
+{
+    if (g->replay_has_dice) {
+        *d0 = g->replay_dice[0];
+        *d1 = g->replay_dice[1];
+        g->replay_has_dice = 0;
+    } else {
+        *d0 = 1 + rng_below(g, 6);
+        *d1 = 1 + rng_below(g, 6);
+    }
+}
+
 static void jail_roll(GameState *g, uint16_t seat)
 {
     Player *p = &g->players[seat];
-    int d0 = 1 + rng_below(g, 6);
-    int d1 = 1 + rng_below(g, 6);
+    int d0, d1;
+    take_dice(g, &d0, &d1);
     g->dice[0] = (uint8_t)d0;
     g->dice[1] = (uint8_t)d1;
     ev(g, EV_DICE, seat, 0, (int32_t)((d1 << 8) | d0));
@@ -986,8 +1108,8 @@ static void do_roll(GameState *g)
         return;
     }
 
-    int d0 = 1 + rng_below(g, 6);
-    int d1 = 1 + rng_below(g, 6);
+    int d0, d1;
+    take_dice(g, &d0, &d1);
     g->dice[0] = (uint8_t)d0;
     g->dice[1] = (uint8_t)d1;
     ev(g, EV_DICE, seat, 0, (int32_t)((d1 << 8) | d0));
@@ -1032,7 +1154,8 @@ static int trade_sides_valid(const GameState *g, uint16_t from, uint16_t to,
     for (uint16_t i = 0; i < ngive; i++) {
         int sq = give[i];
         if (!valid_square(g, sq)) return 0;
-        if (g->own[sq].owner != from + 1 || g->own[sq].houses) return 0;
+        if (g->own[sq].owner != from + 1 || !game_can_trade_property(g, sq))
+            return 0;
         for (uint16_t j = 0; j < i; j++)
             if (give[j] == give[i]) return 0;
         for (uint16_t j = 0; j < nwant; j++)
@@ -1041,7 +1164,8 @@ static int trade_sides_valid(const GameState *g, uint16_t from, uint16_t to,
     for (uint16_t i = 0; i < nwant; i++) {
         int sq = want[i];
         if (!valid_square(g, sq)) return 0;
-        if (g->own[sq].owner != to + 1 || g->own[sq].houses) return 0;
+        if (g->own[sq].owner != to + 1 || !game_can_trade_property(g, sq))
+            return 0;
         for (uint16_t j = 0; j < i; j++)
             if (want[j] == want[i]) return 0;
     }
@@ -1076,13 +1200,152 @@ static void resolve_join_name(const GameState *g, const char *raw, int bot,
     }
 }
 
+static size_t name_hash_ci(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        h ^= c;
+        h *= 16777619u;
+    }
+    return (size_t)h;
+}
+
+static int name_ht_grow(GameState *g)
+{
+    size_t cap = g->name_ht_cap ? g->name_ht_cap * 2 : 64;
+    while (cap < g->name_ht_used * 2 + 32) cap *= 2;
+    uint32_t *nt = calloc(cap, sizeof *nt);
+    if (!nt) return 0;
+    size_t mask = cap - 1, live = 0;
+    for (size_t i = 0; i < g->name_ht_cap; i++) {
+        uint32_t v = g->name_ht[i];
+        if (v == 0 || v == UINT32_MAX) continue;
+        uint16_t s = (uint16_t)(v - 1);
+        if (s >= g->num_players || !g->players[s].used) continue;
+        size_t idx = name_hash_ci(g->players[s].name) & mask;
+        while (nt[idx] != 0) idx = (idx + 1) & mask;
+        nt[idx] = v;
+        live++;
+    }
+    free(g->name_ht);
+    g->name_ht = nt;
+    g->name_ht_cap = cap;
+    g->name_ht_used = live;
+    return 1;
+}
+
+static int name_ht_rebuild(GameState *g, size_t min_cap)
+{
+    size_t cap = g->name_ht_cap ? g->name_ht_cap : 64;
+    if (cap < min_cap) cap = min_cap;
+    while (cap < (size_t)g->num_players * 2 + 16) cap *= 2;
+    uint32_t *nt = calloc(cap, sizeof *nt);
+    if (!nt) return 0;
+    size_t mask = cap - 1, used = 0;
+    for (uint16_t s = 0; s < g->num_players; s++) {
+        if (!g->players[s].used) continue;
+        size_t idx = name_hash_ci(g->players[s].name) & mask;
+        while (nt[idx] != 0) idx = (idx + 1) & mask;
+        nt[idx] = (uint32_t)s + 1u;
+        used++;
+    }
+    free(g->name_ht);
+    g->name_ht = nt;
+    g->name_ht_cap = cap;
+    g->name_ht_used = used;
+    return 1;
+}
+
+static int name_ht_insert(GameState *g, uint16_t seat)
+{
+    if (g->name_ht_cap == 0 ||
+        (g->name_ht_used + 1) * 10 >= g->name_ht_cap * 7) {
+        if (!name_ht_grow(g)) return 0;
+    }
+    size_t mask = g->name_ht_cap - 1;
+    size_t idx = name_hash_ci(g->players[seat].name) & mask;
+    size_t tomb = (size_t)-1;
+    for (;;) {
+        uint32_t v = g->name_ht[idx];
+        if (v == 0) {
+            size_t put = (tomb != (size_t)-1) ? tomb : idx;
+            if (g->name_ht[put] == 0) g->name_ht_used++;
+            g->name_ht[put] = (uint32_t)seat + 1u;
+            return 1;
+        }
+        if (v == UINT32_MAX && tomb == (size_t)-1) tomb = idx;
+        idx = (idx + 1) & mask;
+    }
+}
+
+static void name_ht_remove(GameState *g, uint16_t seat, const char *old_name)
+{
+    if (!g->name_ht || !g->name_ht_cap || !old_name) return;
+    size_t mask = g->name_ht_cap - 1;
+    size_t idx = name_hash_ci(old_name) & mask;
+    uint32_t want = (uint32_t)seat + 1u;
+    for (;;) {
+        uint32_t v = g->name_ht[idx];
+        if (v == 0) return;
+        if (v == want) {
+            g->name_ht[idx] = UINT32_MAX;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+uint16_t game_find_seat_by_name(const GameState *g, const char *name)
+{
+    if (!g || !name || !name[0]) return SEAT_NONE;
+    if (g->name_ht && g->name_ht_cap) {
+        size_t mask = g->name_ht_cap - 1;
+        size_t idx = name_hash_ci(name) & mask;
+        for (;;) {
+            uint32_t v = g->name_ht[idx];
+            if (v == 0) return SEAT_NONE;
+            if (v != UINT32_MAX) {
+                uint16_t s = (uint16_t)(v - 1u);
+                if (s < g->num_players && g->players[s].used &&
+                    ascii_icmp(g->players[s].name, name) == 0)
+                    return s;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    for (uint16_t s = 0; s < g->num_players; s++)
+        if (g->players[s].used && ascii_icmp(g->players[s].name, name) == 0)
+            return s;
+    return SEAT_NONE;
+}
+
+void game_rebuild_caches(GameState *g)
+{
+    if (!g) return;
+    uint16_t active = 0;
+    for (uint16_t s = 0; s < g->num_players; s++)
+        if (seat_active(g, s)) active++;
+    g->active_count = active;
+    uint16_t rem = active;
+    if (g->phase == PH_AUCTION && g->auction_passed) {
+        rem = 0;
+        for (uint16_t s = 0; s < g->num_players; s++)
+            if (seat_active(g, s) && !g->auction_passed[s]) rem++;
+    }
+    g->auction_rem = rem;
+    free(g->name_ht);
+    g->name_ht = NULL;
+    g->name_ht_cap = 0;
+    g->name_ht_used = 0;
+    name_ht_rebuild(g, 64);
+}
+
 static int name_in_use(const GameState *g, const char *name, uint16_t exclude_seat)
 {
-    for (uint16_t s = 0; s < g->num_players; s++) {
-        if (s == exclude_seat || !g->players[s].used) continue;
-        if (ascii_icmp(g->players[s].name, name) == 0) return 1;
-    }
-    return 0;
+    uint16_t s = game_find_seat_by_name(g, name);
+    return s != SEAT_NONE && s != exclude_seat;
 }
 
 MonoStatus game_check(const GameState *g, const Action *a)
@@ -1224,7 +1487,10 @@ MonoStatus game_check(const GameState *g, const Action *a)
             const OpenTrade *tr = &g->trades[idx];
             if (!(seat == tr->offer.to && a->u.trade.to == tr->from))
                 return MONO_EILLEGAL;
-        } else if (g->num_trades >= MAX_TRADES) {
+            if (count_trades_from(g, seat) >= MAX_TRADES_PER_SENDER)
+                return MONO_ELIMIT;
+        } else if (count_trades_from(g, seat) >= MAX_TRADES_PER_SENDER ||
+                   g->num_trades >= MAX_TRADES_TOTAL) {
             return MONO_ELIMIT;
         }
         return trade_sides_valid(g, seat, a->u.trade.to, a->u.trade.give,
@@ -1274,11 +1540,17 @@ static void do_join(GameState *g, const char *name, int bot)
     p->pos = 0;
     p->token = (uint8_t)(seat % 16);
     g->num_players++;
+    g->active_count++;
+    if (g->phase != PH_AUCTION) g->auction_rem = g->active_count;
+    if (!name_ht_insert(g, seat)) name_ht_rebuild(g, 64);
     ev(g, EV_JOIN, seat, 0, bot);
 }
 
 static void do_start(GameState *g)
 {
+    g->active_count = g->num_players;
+    g->auction_rem = g->num_players;
+    if (!g->name_ht) name_ht_rebuild(g, 64);
     for (uint16_t s = 0; s < g->num_players; s++) {
         Player *p = &g->players[s];
         p->cash = g->rules.start_cash;
@@ -1322,6 +1594,9 @@ static void do_leave(GameState *g, uint16_t seat)
             g->players[s] = g->players[s + 1];
         g->num_players--;
         memset(&g->players[g->num_players], 0, sizeof g->players[0]);
+        if (g->active_count > 0) g->active_count--;
+        g->auction_rem = g->active_count;
+        name_ht_rebuild(g, 64);
         ev(g, EV_LEAVE, seat, 0, 0);
         return;
     }
@@ -1364,7 +1639,10 @@ static void do_bid(GameState *g, int32_t amount)
 
 static void do_pass_bid(GameState *g)
 {
-    g->auction_passed[g->auction_turn] = 1;
+    if (!g->auction_passed[g->auction_turn]) {
+        g->auction_passed[g->auction_turn] = 1;
+        if (g->auction_rem > 0) g->auction_rem--;
+    }
     int rem = auction_remaining(g);
     if (rem == 0 || (rem == 1 && g->auction_high != SEAT_NONE)) {
         auction_finish(g);
@@ -1463,16 +1741,24 @@ static void do_destroy(GameState *g, uint16_t seat, int sq)
     settle_if_able(g);
 }
 
+static int count_trades_from(const GameState *g, uint16_t seat)
+{
+    int n = 0;
+    for (uint16_t i = 0; i < g->num_trades; i++)
+        if (g->trades[i].from == seat) n++;
+    return n;
+}
+
 static int ensure_trade_cap(GameState *g)
 {
     if (g->num_trades < g->cap_trades) return 1;
-    uint16_t cap = g->cap_trades ? (uint16_t)(g->cap_trades * 2) : 8;
-    if (cap > MAX_TRADES) cap = MAX_TRADES;
+    uint32_t cap = g->cap_trades ? (uint32_t)g->cap_trades * 2u : 8u;
+    if (cap > MAX_TRADES_TOTAL) cap = MAX_TRADES_TOTAL;
     if (cap <= g->num_trades) return 0;
     OpenTrade *arr = realloc(g->trades, (size_t)cap * sizeof *arr);
     if (!arr) return 0;
     g->trades = arr;
-    g->cap_trades = cap;
+    g->cap_trades = (uint16_t)cap;
     return 1;
 }
 
@@ -1569,22 +1855,34 @@ MonoStatus game_apply(GameState *g, const Action *act)
 
     g->num_events = 0;
     uint16_t seat = act->player;
+    replay_load(g, act->outcome);
 
     switch (act->type) {
     case ACT_JOIN:
-        if (!ensure_seats(g, (uint16_t)(g->num_players + 1))) return MONO_ENOMEM;
+        if (!ensure_seats(g, (uint16_t)(g->num_players + 1))) {
+            replay_clear(g);
+            return MONO_ENOMEM;
+        }
         do_join(g, act->u.name, 0);
         break;
 
     case ACT_ADD_BOT:
-        if (!ensure_seats(g, (uint16_t)(g->num_players + 1))) return MONO_ENOMEM;
+        if (!ensure_seats(g, (uint16_t)(g->num_players + 1))) {
+            replay_clear(g);
+            return MONO_ENOMEM;
+        }
         do_join(g, act->u.name, 1);
         break;
 
-    case ACT_RENAME:
+    case ACT_RENAME: {
+        char old_name[MONO_NAME_LEN];
+        mono_str_copy(old_name, sizeof old_name, g->players[seat].name);
+        name_ht_remove(g, seat, old_name);
         mono_str_copy(g->players[seat].name, sizeof g->players[seat].name,
                       act->u.name[0] ? act->u.name : "Player");
+        if (!name_ht_insert(g, seat)) name_ht_rebuild(g, 64);
         break;
+    }
 
     case ACT_LEAVE:
         do_leave(g, seat);
@@ -1673,7 +1971,10 @@ MonoStatus game_apply(GameState *g, const Action *act)
         break;
 
     case ACT_TRADE_OFFER:
-        if (do_offer(g, seat, act->a, &act->u.trade) != MONO_OK) return MONO_ENOMEM;
+        if (do_offer(g, seat, act->a, &act->u.trade) != MONO_OK) {
+            replay_clear(g);
+            return MONO_ENOMEM;
+        }
         break;
 
     case ACT_TRADE_ACCEPT: {
@@ -1691,45 +1992,254 @@ MonoStatus game_apply(GameState *g, const Action *act)
     }
 
     default:
+        replay_clear(g);
         return MONO_EINVAL;
     }
 
+    replay_clear(g);
     g->seq++;
     return MONO_OK;
 }
 
 // --- bot --------------------------------------------------------------------
 
-static void bot_group_stats(const GameState *g, uint16_t seat, int group,
-                            int skip_sq, int *out_total, int *out_mine,
-                            int *out_opp_owners, int *out_opp_max)
+typedef struct {
+    int      unowned, ownable, opp_monopolies;
+    int32_t  max_opp_rent, reserve;
+    int      my_rr, my_util;
+    uint16_t opp_rr_top1_seat;
+    int      opp_rr_top1_cnt, opp_rr_top2_cnt;
+    int      grp_total[MAX_GROUPS];
+    int      grp_mine[MAX_GROUPS];
+    int      grp_opp_owners[MAX_GROUPS];
+    int      grp_opp_max[MAX_GROUPS];
+    int      grp_has_houses[MAX_GROUPS];
+    uint16_t grp_sole_owner[MAX_GROUPS];
+    int      grp_full_owner[MAX_GROUPS];
+    uint16_t grp_opp_top1_seat[MAX_GROUPS];
+    int      grp_opp_top1_cnt[MAX_GROUPS];
+    int      grp_opp_top2_cnt[MAX_GROUPS];
+} BotCtx;
+
+typedef struct {
+    uint16_t rr_owners[MAX_SQUARES];
+    uint16_t ut_owners[MAX_SQUARES];
+    uint16_t grp_owners[MAX_SQUARES];
+    uint16_t rr_stack[512];
+    uint16_t ut_stack[512];
+} BotScratch;
+
+// Bot prepass scratch: rules code runs single-threaded (host/offline loop).
+static BotScratch bot_scratch;
+static BotCtx bot_ctx_seat;
+static BotCtx bot_ctx_other;
+
+static int cmp_u16(const void *a, const void *b)
+{
+    uint16_t x = *(const uint16_t *)a, y = *(const uint16_t *)b;
+    return (x > y) - (x < y);
+}
+
+static int count_sorted_u16(const uint16_t *owners, int n, uint16_t v)
+{
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (owners[mid] < v) lo = mid + 1;
+        else hi = mid;
+    }
+    int first = lo;
+    hi = n;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (owners[mid] <= v) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo - first;
+}
+
+static void analyze_sorted_owners(const GameState *g, const uint16_t *owners,
+                                  int n, uint16_t seat, int *out_opp_owners,
+                                  int *out_opp_max, uint16_t *out_top1_seat,
+                                  int *out_top1_cnt, int *out_top2_cnt)
+{
+    int opp_o = 0, opp_m = 0, t1c = 0, t2c = 0;
+    uint16_t t1s = SEAT_NONE;
+    int i = 0;
+    while (i < n) {
+        uint16_t cur = owners[i];
+        int j = i + 1;
+        while (j < n && owners[j] == cur) j++;
+        int cnt = j - i;
+        if (cur != seat && (!g || seat_active(g, cur))) {
+            opp_o++;
+            if (cnt > opp_m) opp_m = cnt;
+            if (cnt > t1c) { t2c = t1c; t1c = cnt; t1s = cur; }
+            else if (cnt > t2c) { t2c = cnt; }
+        }
+        i = j;
+    }
+    if (out_opp_owners) *out_opp_owners = opp_o;
+    if (out_opp_max) *out_opp_max = opp_m;
+    if (out_top1_seat) *out_top1_seat = t1s;
+    if (out_top1_cnt) *out_top1_cnt = t1c;
+    if (out_top2_cnt) *out_top2_cnt = t2c;
+}
+
+static void bot_ctx_init(const GameState *g, uint16_t seat, BotCtx *c)
+{
+    memset(c, 0, sizeof *c);
+    c->opp_rr_top1_seat = SEAT_NONE;
+    for (int i = 0; i < MAX_GROUPS; i++) {
+        c->grp_sole_owner[i] = SEAT_NONE;
+        c->grp_opp_top1_seat[i] = SEAT_NONE;
+    }
+    BotScratch *sc = &bot_scratch;
+    memset(sc->rr_stack, 0, sizeof sc->rr_stack);
+    memset(sc->ut_stack, 0, sizeof sc->ut_stack);
+    int fast_p = (g->num_players <= 512);
+    int n_rr = 0, n_ut = 0;
+
+    for (int sq = 0; sq < g->board->num_squares; sq++) {
+        uint8_t t = g->board->sq[sq].type;
+        if (t != SQ_PROPERTY && t != SQ_RAILROAD && t != SQ_UTILITY) continue;
+        c->ownable++;
+        uint16_t own = g->own[sq].owner;
+        if (own == OWNER_NONE) { c->unowned++; continue; }
+        uint16_t ow = (uint16_t)(own - 1);
+        if (ow >= g->num_players) continue;
+        if (t == SQ_RAILROAD) {
+            if (ow == seat) c->my_rr++;
+            if (fast_p) sc->rr_stack[ow]++;
+            if (n_rr < MAX_SQUARES) sc->rr_owners[n_rr++] = ow;
+        } else if (t == SQ_UTILITY) {
+            if (ow == seat) c->my_util++;
+            if (fast_p) sc->ut_stack[ow]++;
+            if (n_ut < MAX_SQUARES) sc->ut_owners[n_ut++] = ow;
+        }
+    }
+    if (n_rr > 1)
+        qsort(sc->rr_owners, (size_t)n_rr, sizeof(uint16_t), cmp_u16);
+    analyze_sorted_owners(g, sc->rr_owners, n_rr, seat, NULL, NULL,
+                          &c->opp_rr_top1_seat, &c->opp_rr_top1_cnt,
+                          &c->opp_rr_top2_cnt);
+    if (!fast_p && n_ut > 1)
+        qsort(sc->ut_owners, (size_t)n_ut, sizeof(uint16_t), cmp_u16);
+
+    int ng = g->board->num_groups;
+    if (ng > MAX_GROUPS) ng = MAX_GROUPS;
+    for (int grp = 0; grp < ng; grp++) {
+        int tot = board_group_size(g->board, grp);
+        c->grp_total[grp] = tot;
+        if (tot <= 0) continue;
+        uint16_t first_own =
+            g->own[board_group_member(g->board, grp, 0)].owner;
+        int all_same = (first_own != OWNER_NONE);
+        int go_cnt = 0;
+        for (int i = 0; i < tot; i++) {
+            int sq = board_group_member(g->board, grp, i);
+            const Ownership *o = &g->own[sq];
+            if (o->houses) c->grp_has_houses[grp] = 1;
+            if (o->owner != first_own) all_same = 0;
+            if (o->owner == OWNER_NONE) continue;
+            if (o->owner == seat + 1) c->grp_mine[grp]++;
+            else if (go_cnt < MAX_SQUARES)
+                sc->grp_owners[go_cnt++] = (uint16_t)(o->owner - 1);
+        }
+        if (go_cnt > 1)
+            qsort(sc->grp_owners, (size_t)go_cnt, sizeof(uint16_t), cmp_u16);
+        analyze_sorted_owners(NULL, sc->grp_owners, go_cnt, seat,
+                              &c->grp_opp_owners[grp], &c->grp_opp_max[grp],
+                              &c->grp_opp_top1_seat[grp],
+                              &c->grp_opp_top1_cnt[grp],
+                              &c->grp_opp_top2_cnt[grp]);
+        if (all_same) {
+            uint16_t sole = (uint16_t)(first_own - 1);
+            c->grp_sole_owner[grp] = sole;
+            c->grp_full_owner[grp] = 1;
+            if (sole != seat && seat_active(g, sole))
+                c->opp_monopolies++;
+        }
+    }
+
+    for (int sq = 0; sq < g->board->num_squares; sq++) {
+        const SquareDef *q = &g->board->sq[sq];
+        const Ownership *o = &g->own[sq];
+        if (o->owner == OWNER_NONE || o->owner == seat + 1 || o->mortgaged)
+            continue;
+        uint16_t ow = (uint16_t)(o->owner - 1);
+        int32_t rent = 0;
+        if (q->type == SQ_PROPERTY) {
+            if (o->houses > 0) rent = q->rent[o->houses];
+            else {
+                rent = q->rent[0];
+                if (g->rules.double_rent_full && q->group < ng &&
+                    c->grp_total[q->group] > 1 &&
+                    c->grp_full_owner[q->group] &&
+                    c->grp_sole_owner[q->group] != seat)
+                    rent *= 2;
+            }
+        } else if (q->type == SQ_RAILROAD && ow < g->num_players) {
+            int k = fast_p ? sc->rr_stack[ow]
+                           : count_sorted_u16(sc->rr_owners, n_rr, ow);
+            if (k < 1) k = 1;
+            if (k > 4) k = 4;
+            rent = q->rent[k - 1];
+        } else if (q->type == SQ_UTILITY && ow < g->num_players) {
+            int k = fast_p ? sc->ut_stack[ow]
+                           : count_sorted_u16(sc->ut_owners, n_ut, ow);
+            if (k < 1) k = 1;
+            if (k > 2) k = 2;
+            rent = q->rent[k - 1] * 7;
+        }
+        if (rent > c->max_opp_rent) c->max_opp_rent = rent;
+    }
+
+    int32_t res = c->max_opp_rent / 2;
+    if (res < 60) res = 60;
+    if (res > 280) res = 280;
+    if (c->ownable > 0 && c->unowned > c->ownable / 2 &&
+        c->opp_monopolies == 0)
+        res = 50;
+    c->reserve = res;
+}
+
+static void bot_group_stats_fast(const GameState *g, const BotCtx *ctx,
+                                 uint16_t seat, int group, int skip_sq,
+                                 int *out_total, int *out_mine,
+                                 int *out_opp_owners, int *out_opp_max)
 {
     int total = 0, mine = 0, opp_owners = 0, opp_max = 0;
-    if (group >= 0 && group < g->board->num_groups) {
-        int n = board_group_size(g->board, group);
-        // track counts per opponent (up to 32 inline; fallback if huge)
-        for (int i = 0; i < n; i++) {
-            int sq = board_group_member(g->board, group, i);
-            total++;
-            if (sq == skip_sq) continue;
-            uint16_t own = g->own[sq].owner;
-            if (own == OWNER_NONE) continue;
-            uint16_t oseat = own - 1;
-            if (oseat == seat) {
-                mine++;
-            } else {
-                // check if this opponent was already counted
-                int seen = 0, cnt = 0;
-                for (int j = 0; j < n; j++) {
-                    int sq2 = board_group_member(g->board, group, j);
-                    if (sq2 == skip_sq) continue;
-                    if (g->own[sq2].owner == own) {
-                        if (j < i) seen = 1;
-                        cnt++;
+    if (group >= 0 && group < MAX_GROUPS) {
+        total = ctx->grp_total[group];
+        mine = ctx->grp_mine[group];
+        opp_owners = ctx->grp_opp_owners[group];
+        opp_max = ctx->grp_opp_max[group];
+        if (skip_sq >= 0 && skip_sq < g->board->num_squares) {
+            uint16_t own = g->own[skip_sq].owner;
+            if (own == (uint16_t)(seat + 1)) {
+                if (mine > 0) mine--;
+            } else if (own != OWNER_NONE) {
+                uint16_t own_s = (uint16_t)(own - 1);
+                int gs = board_group_size(g->board, group);
+                int own_count;
+                if (ctx->grp_opp_top1_seat[group] == own_s) {
+                    own_count = ctx->grp_opp_top1_cnt[group];
+                } else {
+                    own_count = 0;
+                    for (int i = 0; i < gs; i++) {
+                        int sq = board_group_member(g->board, group, i);
+                        if (g->own[sq].owner == own) own_count++;
                     }
                 }
-                if (!seen) opp_owners++;
-                if (cnt > opp_max) opp_max = cnt;
+                if (own_count > 0) {
+                    if (own_count == 1 && opp_owners > 0) opp_owners--;
+                    if (ctx->grp_opp_top1_seat[group] == own_s) {
+                        int rem = own_count - 1;
+                        int t2 = ctx->grp_opp_top2_cnt[group];
+                        opp_max = rem > t2 ? rem : t2;
+                    }
+                }
             }
         }
     }
@@ -1739,38 +2249,39 @@ static void bot_group_stats(const GameState *g, uint16_t seat, int group,
     *out_opp_max = opp_max;
 }
 
-static int32_t bot_square_value(const GameState *g, uint16_t seat, int sq)
+static int32_t bot_square_value_fast(const GameState *g, const BotCtx *c,
+                                     uint16_t seat, int sq)
 {
     if (sq < 0 || sq >= g->board->num_squares) return 0;
     const SquareDef *q = &g->board->sq[sq];
     int32_t base = q->price;
     if (base <= 0) return 0;
+    uint16_t own = g->own[sq].owner;
 
     if (q->type == SQ_RAILROAD) {
-        int mine = game_count_owned(g, seat, SQ_RAILROAD);
-        if (g->own[sq].owner == seat + 1 && mine > 0) mine--;
+        int mine = c->my_rr;
+        if (own == (uint16_t)(seat + 1) && mine > 0) mine--;
         int32_t val = base * (10 + mine * 4) / 10;
-        // defensive value if an opponent already holds 2+ railroads
-        for (uint16_t s = 0; s < g->num_players; s++) {
-            if (s == seat || !seat_active(g, s)) continue;
-            int oc = game_count_owned(g, s, SQ_RAILROAD);
-            if (g->own[sq].owner == s + 1 && oc > 0) oc--;
-            if (oc >= 2) { val += base / 3; break; }
+        uint16_t own_s = (own != OWNER_NONE) ? (uint16_t)(own - 1) : SEAT_NONE;
+        int max_opp_ex = c->opp_rr_top1_cnt;
+        if (own_s == c->opp_rr_top1_seat && own_s != SEAT_NONE) {
+            int rem = c->opp_rr_top1_cnt - 1;
+            max_opp_ex = rem > c->opp_rr_top2_cnt ? rem
+                                                  : c->opp_rr_top2_cnt;
         }
+        if (max_opp_ex >= 2) val += base / 3;
         return val;
     }
 
     if (q->type == SQ_UTILITY) {
-        int mine = game_count_owned(g, seat, SQ_UTILITY);
-        if (g->own[sq].owner == seat + 1 && mine > 0) mine--;
+        int mine = c->my_util;
+        if (own == (uint16_t)(seat + 1) && mine > 0) mine--;
         return base * (mine > 0 ? 12 : 8) / 10;
     }
 
     if (q->type != SQ_PROPERTY) return base;
 
     int32_t val = base;
-
-    // yield bonus: 3-house rent relative to property + 3-house build cost
     if (q->house_cost > 0 && q->rent[3] > 0) {
         int32_t cost3 = base + 3 * q->house_cost;
         int32_t yield_pct = (q->rent[3] * 100) / (cost3 > 0 ? cost3 : 1);
@@ -1782,13 +2293,12 @@ static int32_t bot_square_value(const GameState *g, uint16_t seat, int sq)
     }
 
     int total, mine, opp_owners, opp_max;
-    bot_group_stats(g, seat, q->group, sq, &total, &mine, &opp_owners, &opp_max);
+    bot_group_stats_fast(g, c, seat, q->group, sq,
+                         &total, &mine, &opp_owners, &opp_max);
     if (total > 0) {
         if (opp_owners == 0 && mine == total - 1) {
-            // completes our monopoly
             val += base * 13 / 10 + 100;
         } else if (total > 1 && opp_owners == 1 && opp_max == total - 1) {
-            // blocks an opponent from completing their monopoly
             val += base * 9 / 10 + 60;
         } else if (opp_owners == 0 && mine > 0) {
             val += base * mine / 3;
@@ -1799,52 +2309,13 @@ static int32_t bot_square_value(const GameState *g, uint16_t seat, int sq)
     return val > 10 ? val : 10;
 }
 
-static void bot_board_state(const GameState *g, uint16_t seat,
-                            int *out_unowned, int *out_ownable,
-                            int *out_opp_monopolies, int32_t *out_max_opp_rent)
+static int32_t bot_trade_value_fast(const GameState *g, const BotCtx *c,
+                                    uint16_t seat, int sq)
 {
-    int unowned = 0, ownable = 0, opp_mono = 0;
-    int32_t max_rent = 0;
-
-    for (int sq = 0; sq < g->board->num_squares; sq++) {
-        uint8_t t = g->board->sq[sq].type;
-        if (t != SQ_PROPERTY && t != SQ_RAILROAD && t != SQ_UTILITY) continue;
-        ownable++;
-        uint16_t own = g->own[sq].owner;
-        if (own == OWNER_NONE) {
-            unowned++;
-        } else if (own != seat + 1 && !g->own[sq].mortgaged) {
-            int32_t rent = game_rent(g, sq, 7);
-            if (rent > max_rent) max_rent = rent;
-        }
-    }
-
-    for (int grp = 0; grp < g->board->num_groups; grp++) {
-        for (uint16_t s = 0; s < g->num_players; s++) {
-            if (s == seat || !seat_active(g, s)) continue;
-            if (game_owns_group(g, s, grp)) { opp_mono++; break; }
-        }
-    }
-
-    *out_unowned = unowned;
-    *out_ownable = ownable;
-    *out_opp_monopolies = opp_mono;
-    *out_max_opp_rent = max_rent;
-}
-
-static int32_t bot_cash_reserve(const GameState *g, uint16_t seat)
-{
-    int unowned, ownable, opp_mono;
-    int32_t max_rent;
-    bot_board_state(g, seat, &unowned, &ownable, &opp_mono, &max_rent);
-
-    int32_t res = max_rent / 2;
-    if (res < 60) res = 60;
-    if (res > 280) res = 280;
-    // early game: keep minimal reserve so we grab unowned properties
-    if (ownable > 0 && unowned > ownable / 2 && opp_mono == 0)
-        res = 50;
-    return res;
+    int32_t v = bot_square_value_fast(g, c, seat, sq);
+    if (sq >= 0 && sq < g->board->num_squares && g->own[sq].mortgaged)
+        v -= game_unmortgage_cost(g, sq);
+    return v;
 }
 
 static int bot_recent_trade_event(const GameState *g)
@@ -1865,10 +2336,13 @@ static int bot_has_outgoing_trade(const GameState *g, uint16_t seat)
 }
 
 static int bot_respond_trade(const GameState *g, uint16_t seat,
+                             const BotCtx *ctx,
                              const OpenTrade *tr, Action *out)
 {
     const StoredTrade *t = &tr->offer;
     const Player *p = &g->players[seat];
+    bot_ctx_init(g, tr->from, &bot_ctx_other);
+    const BotCtx *from_ctx = &bot_ctx_other;
 
     // cash check: don't accept if paying cash leaves us dangerously broke
     if (t->cash < 0 && p->cash - (-t->cash) < 40) {
@@ -1886,26 +2360,26 @@ static int bot_respond_trade(const GameState *g, uint16_t seat,
 
     for (uint16_t i = 0; i < t->num_give; i++) {
         int sq = t->give[i];
-        int32_t v = bot_square_value(g, seat, sq);
-        if (g->own[sq].mortgaged) v -= g->board->sq[sq].price / 10;
+        int32_t v = bot_trade_value_fast(g, ctx, seat, sq);
         gain += v;
         const SquareDef *q = &g->board->sq[sq];
         if (q->type == SQ_PROPERTY) {
             int tot, mine, oo, om;
-            bot_group_stats(g, seat, q->group, sq, &tot, &mine, &oo, &om);
+            bot_group_stats_fast(g, ctx, seat, q->group, sq,
+                                 &tot, &mine, &oo, &om);
             if (tot > 0 && oo == 0 && mine == tot - 1) i_complete = 1;
         }
     }
 
     for (uint16_t i = 0; i < t->num_want; i++) {
         int sq = t->want[i];
-        int32_t v = bot_square_value(g, seat, sq);
-        if (g->own[sq].mortgaged) v -= g->board->sq[sq].price / 10;
+        int32_t v = bot_trade_value_fast(g, ctx, seat, sq);
         gain -= v;
         const SquareDef *q = &g->board->sq[sq];
         if (q->type == SQ_PROPERTY) {
             int tot, his, oo, om;
-            bot_group_stats(g, tr->from, q->group, sq, &tot, &his, &oo, &om);
+            bot_group_stats_fast(g, from_ctx, tr->from, q->group, sq,
+                                 &tot, &his, &oo, &om);
             if (tot > 0 && oo == 0 && his == tot - 1) opp_completes = 1;
         }
     }
@@ -1949,7 +2423,7 @@ static int bot_respond_trade(const GameState *g, uint16_t seat,
 }
 
 static int bot_propose_trade(const GameState *g, uint16_t seat, int32_t reserve,
-                             Action *out)
+                             const BotCtx *ctx, Action *out)
 {
     static uint16_t bot_give[1];
     static uint16_t bot_want[1];
@@ -1957,6 +2431,7 @@ static int bot_propose_trade(const GameState *g, uint16_t seat, int32_t reserve,
     const Player *p = &g->players[seat];
     if (p->cash < reserve + 60) return 0;
 
+    uint16_t tctx_target = SEAT_NONE;
     // Look for a group where we are 1 square short of a monopoly.
     for (int grp = 0; grp < g->board->num_groups; grp++) {
         int total = board_group_size(g->board, grp);
@@ -1972,8 +2447,13 @@ static int bot_propose_trade(const GameState *g, uint16_t seat, int32_t reserve,
             continue;
         uint16_t target = g->own[missing_sq].owner - 1;
         if (target == seat || !seat_active(g, target)) continue;
+        if (target != tctx_target) {
+            bot_ctx_init(g, target, &bot_ctx_other);
+            tctx_target = target;
+        }
+        const BotCtx *tctx = &bot_ctx_other;
 
-        int32_t want_val = bot_square_value(g, target, missing_sq);
+        int32_t want_val = bot_trade_value_fast(g, tctx, target, missing_sq);
         int best_give = -1;
         int32_t best_give_score = -1;
 
@@ -1981,12 +2461,15 @@ static int bot_propose_trade(const GameState *g, uint16_t seat, int32_t reserve,
         for (int sq = 0; sq < g->board->num_squares; sq++) {
             if (g->own[sq].owner != seat + 1 || g->own[sq].houses > 0) continue;
             const SquareDef *q = &g->board->sq[sq];
-            if (q->type == SQ_PROPERTY) {
-                if (q->group == grp || game_owns_group(g, seat, q->group)) continue;
-                if (group_has_houses(g, q->group)) continue;
+            if (q->type == SQ_PROPERTY && q->group < MAX_GROUPS) {
+                if (q->group == grp ||
+                    (ctx->grp_full_owner[q->group] &&
+                     ctx->grp_sole_owner[q->group] == seat))
+                    continue;
+                if (ctx->grp_has_houses[q->group]) continue;
             }
-            int32_t his_val = bot_square_value(g, target, sq);
-            int32_t my_loss = bot_square_value(g, seat, sq);
+            int32_t his_val = bot_trade_value_fast(g, tctx, target, sq);
+            int32_t my_loss = bot_trade_value_fast(g, ctx, seat, sq);
             int32_t score = his_val - my_loss / 2;
             if (score > best_give_score) {
                 best_give_score = score;
@@ -1996,7 +2479,8 @@ static int bot_propose_trade(const GameState *g, uint16_t seat, int32_t reserve,
 
         int32_t offer_cash = 0;
         if (best_give >= 0) {
-            int32_t give_val_to_him = bot_square_value(g, target, best_give);
+            int32_t give_val_to_him =
+                bot_trade_value_fast(g, tctx, target, best_give);
             offer_cash = want_val - give_val_to_him + 30;
             if (offer_cash < 0) offer_cash = 0;
         } else {
@@ -2030,11 +2514,13 @@ int bot_choose(const GameState *g, uint16_t seat, Action *out)
     if (!g || !out || !seat_active(g, seat)) return 0;
     memset(out, 0, sizeof *out);
     out->player = seat;
+    bot_ctx_init(g, seat, &bot_ctx_seat);
+    const BotCtx *ctx = &bot_ctx_seat;
 
     const OpenTrade *pending_tr = game_first_trade_to(g, seat);
     if (pending_tr &&
         g->phase != PH_LOBBY && g->phase != PH_GAME_OVER && g->phase != PH_AUCTION) {
-        return bot_respond_trade(g, seat, pending_tr, out);
+        return bot_respond_trade(g, seat, ctx, pending_tr, out);
     }
 
     switch (g->phase) {
@@ -2042,12 +2528,10 @@ int bot_choose(const GameState *g, uint16_t seat, Action *out)
         if (seat != g->current) return 0;
         const Player *p = &g->players[seat];
         if (p->in_jail) {
-            int unowned, ownable, opp_mono;
-            int32_t max_rent;
-            bot_board_state(g, seat, &unowned, &ownable, &opp_mono, &max_rent);
             // Late game with developed opponent monopolies: stay in jail and roll
-            int stay_safe = (ownable > 0 && unowned <= ownable / 4 &&
-                             opp_mono > 0 && p->jail_turns < 2);
+            int stay_safe = (ctx->ownable > 0 &&
+                             ctx->unowned <= ctx->ownable / 4 &&
+                             ctx->opp_monopolies > 0 && p->jail_turns < 2);
             if (!stay_safe) {
                 if (p->jail_cards > 0) {
                     out->type = ACT_USE_JAIL_CARD;
@@ -2068,8 +2552,8 @@ int bot_choose(const GameState *g, uint16_t seat, Action *out)
         const Player *p = &g->players[seat];
         int sq = p->pos;
         int32_t price = g->board->sq[sq].price;
-        int32_t val = bot_square_value(g, seat, sq);
-        int32_t res = bot_cash_reserve(g, seat);
+        int32_t val = bot_square_value_fast(g, ctx, seat, sq);
+        int32_t res = ctx->reserve;
         int urgent = (val >= price * 18 / 10);
         if (p->cash >= price && (urgent || p->cash - price >= res || val >= price * 11 / 10))
             out->type = ACT_BUY;
@@ -2083,8 +2567,8 @@ int bot_choose(const GameState *g, uint16_t seat, Action *out)
         const Player *p = &g->players[seat];
         int sq = g->auction_sq;
         int32_t price = g->board->sq[sq].price;
-        int32_t val = bot_square_value(g, seat, sq);
-        int32_t res = bot_cash_reserve(g, seat);
+        int32_t val = bot_square_value_fast(g, ctx, seat, sq);
+        int32_t res = ctx->reserve;
         int32_t max_bid = val;
         if (val < price * 15 / 10 && p->cash > res) {
             int32_t safe_cap = p->cash - res / 2;
@@ -2113,8 +2597,9 @@ int bot_choose(const GameState *g, uint16_t seat, Action *out)
     case PH_DEBT: {
         if (seat != g->debtor || seat != g->current) return 0;
         const Player *p = &g->players[seat];
+        int active = game_active_count(g);
         int32_t total_debt = g->debt_each
-            ? g->debt_value * (game_active_count(g) > 1 ? game_active_count(g) - 1 : 0)
+            ? g->debt_value * (active > 1 ? active - 1 : 0)
             : g->debt;
         int32_t need = total_debt - p->cash;
 
@@ -2123,9 +2608,11 @@ int bot_choose(const GameState *g, uint16_t seat, Action *out)
         int32_t best_score = INT32_MAX;
         for (int sq = 0; sq < g->board->num_squares; sq++) {
             if (!game_can_mortgage(g, seat, sq)) continue;
-            int32_t val = bot_square_value(g, seat, sq);
+            int32_t val = bot_square_value_fast(g, ctx, seat, sq);
             const SquareDef *q = &g->board->sq[sq];
-            if (q->type == SQ_PROPERTY && game_owns_group(g, seat, q->group))
+            if (q->type == SQ_PROPERTY && q->group < MAX_GROUPS &&
+                ctx->grp_full_owner[q->group] &&
+                ctx->grp_sole_owner[q->group] == seat)
                 val += 500;
             int32_t mval = q->price / 2;
             // slight preference for covering the needed amount cleanly
@@ -2148,7 +2635,7 @@ int bot_choose(const GameState *g, uint16_t seat, Action *out)
             if (!game_can_sell(g, seat, sq)) continue;
             const SquareDef *q = &g->board->sq[sq];
             int h = g->own[sq].houses;
-            int32_t cur_rent = game_rent(g, sq, 7);
+            int32_t cur_rent = q->rent[h];
             int32_t prev_rent = (h > 1) ? q->rent[h - 1] : q->rent[0] * 2;
             int32_t loss = cur_rent - prev_rent;
             int32_t roi = (q->house_cost > 0) ? (loss * 100 / q->house_cost) : loss;
@@ -2170,7 +2657,7 @@ int bot_choose(const GameState *g, uint16_t seat, Action *out)
     case PH_END_TURN: {
         if (seat != g->current) return 0;
         const Player *p = &g->players[seat];
-        int32_t res = bot_cash_reserve(g, seat);
+        int32_t res = ctx->reserve;
 
         // 1. Unmortgage high-value properties when flush.
         int best_unmort = -1;
@@ -2179,7 +2666,7 @@ int bot_choose(const GameState *g, uint16_t seat, Action *out)
             if (g->own[sq].owner != seat + 1 || !g->own[sq].mortgaged) continue;
             int32_t cost = game_unmortgage_cost(g, sq);
             if (p->cash - cost < res) continue;
-            int32_t val = bot_square_value(g, seat, sq);
+            int32_t val = bot_square_value_fast(g, ctx, seat, sq);
             if (val > best_unmort_val) {
                 best_unmort_val = val;
                 best_unmort = sq;
@@ -2199,7 +2686,17 @@ int bot_choose(const GameState *g, uint16_t seat, Action *out)
             const SquareDef *q = &g->board->sq[sq];
             if (p->cash - q->house_cost < res) continue;
             int h = g->own[sq].houses;
-            int32_t cur_rent = game_rent(g, sq, 7);
+            int32_t cur_rent;
+            if (h > 0) {
+                cur_rent = q->rent[h];
+            } else {
+                cur_rent = q->rent[0];
+                if (g->rules.double_rent_full && q->group < MAX_GROUPS &&
+                    ctx->grp_total[q->group] > 1 &&
+                    ctx->grp_full_owner[q->group] &&
+                    ctx->grp_sole_owner[q->group] == seat)
+                    cur_rent *= 2;
+            }
             int32_t next_rent = q->rent[h + 1];
             int32_t roi = (q->house_cost > 0)
                         ? ((next_rent - cur_rent) * 100 / q->house_cost)
@@ -2218,9 +2715,10 @@ int bot_choose(const GameState *g, uint16_t seat, Action *out)
         }
 
         // 3. Propose a monopoly-completing trade (at most once per non-trade action).
-        if (!bot_has_outgoing_trade(g, seat) && g->num_trades < MAX_TRADES &&
+        if (!bot_has_outgoing_trade(g, seat) &&
+            count_trades_from(g, seat) < MAX_TRADES_PER_SENDER &&
             !bot_recent_trade_event(g) &&
-            bot_propose_trade(g, seat, res, out)) {
+            bot_propose_trade(g, seat, res, ctx, out)) {
             return 1;
         }
 
