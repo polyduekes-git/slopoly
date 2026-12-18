@@ -589,6 +589,7 @@ static void step_game_screen(AppState *app)
     int deed_outside = 0;
     int ui_clicked = 0;
     int click_suppressed = 0;
+    int leave_game = 0;
 
     // Click-outside dismissal, evaluated before this frame's buttons so the
     // click that opens a card is never also treated as an outside click.
@@ -611,7 +612,8 @@ static void step_game_screen(AppState *app)
                 click_suppressed = 1;
             }
         } else if (app->show_log) {
-            if (!renderer_log_modal_hit(r, mp.x, mp.y)) {
+            if (!renderer_log_modal_hit(r, mp.x, mp.y) &&
+                !renderer_log_box_hit(r, mp.x, mp.y)) {
                 app->show_log = 0;
                 click_suppressed = 1;
             }
@@ -723,10 +725,13 @@ static void step_game_screen(AppState *app)
     if (g) {
         renderer_draw_board(r, g, board, app->inspect_sq);
         renderer_draw_players(r, g, my_seat);
-        if (renderer_draw_event_log(r)) {
+        int log_blocked = menu_open || app->confirm_bankrupt || app->show_controls ||
+                          app->show_log || game_over || click_suppressed ||
+                          g->phase == PH_AUCTION;
+        if (renderer_draw_event_log(r, g, my_seat, app->inspect_sq, !log_blocked)) {
             ui_clicked = 1;
             if (!menu_open && !app->confirm_bankrupt && !app->show_controls &&
-                !click_suppressed)
+                !click_suppressed && !game_over && g->phase != PH_AUCTION)
                 app->show_log = 1;
         }
         renderer_draw_timers(r, tr_ms, tl_ms, br_ms);
@@ -738,20 +743,6 @@ static void step_game_screen(AppState *app)
         }
 
         renderer_draw_deed_overlay(r, g, board, my_seat, app->inspect_sq);
-
-        int auct_btn = renderer_draw_auction(r, g, my_seat);
-        if (auct_btn) ui_clicked = 1;
-        if (auct_btn && !have_act && !menu_open && !app->confirm_bankrupt &&
-            !app->show_log && !click_suppressed && actor == my_seat &&
-            g->phase == PH_AUCTION) {
-            if (auct_btn == 1) {
-                pending_act.type = ACT_BID; pending_act.a = g->auction_bid + 10; have_act = 1;
-            } else if (auct_btn == 2) {
-                pending_act.type = ACT_BID; pending_act.a = g->auction_bid + 50; have_act = 1;
-            } else if (auct_btn == 3) {
-                pending_act.type = ACT_PASS_BID; have_act = 1;
-            }
-        }
 
         int bar_btn = renderer_draw_action_bar(r, g, my_seat, app->inspect_sq);
         if (bar_btn) ui_clicked = 1;
@@ -780,6 +771,7 @@ static void step_game_screen(AppState *app)
             case 23: pending_act.type = ACT_PAY_JAIL; have_act = 1; break;
             case 24: pending_act.type = ACT_USE_JAIL_CARD; have_act = 1; break;
             case 25: pending_act.type = ACT_CARD_ACK; have_act = 1; break;
+            case 26: pending_act.type = ACT_ROLL; have_act = 1; break;
             default: break;
             }
         }
@@ -794,6 +786,21 @@ static void step_game_screen(AppState *app)
         if (ctrl_btn && app->draft.view == TRADE_VIEW_CLOSED &&
             !app->confirm_bankrupt && !app->show_log && !click_suppressed)
             app->show_controls = !app->show_controls;
+
+        // Drawn after the HUD so the auction dim covers the whole background.
+        int auct_btn = renderer_draw_auction(r, g, my_seat);
+        if (auct_btn) ui_clicked = 1;
+        if (auct_btn && !have_act && !menu_open && !app->confirm_bankrupt &&
+            !app->show_log && !click_suppressed && actor == my_seat &&
+            g->phase == PH_AUCTION) {
+            if (auct_btn == 1) {
+                pending_act.type = ACT_BID; pending_act.a = g->auction_bid + 10; have_act = 1;
+            } else if (auct_btn == 2) {
+                pending_act.type = ACT_BID; pending_act.a = g->auction_bid + 50; have_act = 1;
+            } else if (auct_btn == 3) {
+                pending_act.type = ACT_PASS_BID; have_act = 1;
+            }
+        }
 
         if (app->draft.view != TRADE_VIEW_CLOSED) {
             int tc = click_suppressed ? 0 :
@@ -845,9 +852,16 @@ static void step_game_screen(AppState *app)
         if (deed_outside && !ui_clicked && !have_act)
             app->inspect_sq = -1;
 
-        renderer_draw_game_over(r, g);
+        if (renderer_draw_game_over(r, g)) leave_game = 1;
     }
     renderer_end(r);
+
+    if (leave_game) {
+        close_session(app);
+        app->screen = SCR_MAIN;
+        renderer_set_bg_pattern(r, 0);
+        return;
+    }
 
     if (have_act) session_submit(s, &pending_act);
 

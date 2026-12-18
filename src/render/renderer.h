@@ -143,7 +143,8 @@ int renderer_draw_action_bar(Renderer *r, const GameState *g, uint16_t my_seat,
                              int inspect_sq);
 
 // Full-screen dim + centered victory plaque once PH_GAME_OVER is reached.
-void renderer_draw_game_over(Renderer *r, const GameState *g);
+// Returns 1 when the mobile layout is tapped to return to the main menu.
+int renderer_draw_game_over(Renderer *r, const GameState *g);
 
 // Centered bankruptcy confirmation card.
 // Returns 1=Confirm, 2=Cancel, 0=none.
@@ -161,7 +162,8 @@ void renderer_draw_deed_overlay(Renderer *r, const GameState *g, const Board *b,
 void renderer_draw_card_anim(Renderer *r, const GameState *g);
 
 // Translucent HUD log box (6 rows, scrollable/paginated). Returns 1 if clicked to expand.
-int renderer_draw_event_log(Renderer *r);
+int renderer_draw_event_log(Renderer *r, const GameState *g, uint16_t my_seat,
+                            int inspect_sq, int interactive);
 
 // Centered full event-log modal card; returns 1 on Close/[X] click.
 int renderer_draw_log_modal(Renderer *r);

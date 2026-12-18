@@ -127,8 +127,17 @@ struct Renderer {
     int       log_offset;
     int       log_dragging;
     int       log_modal_offset;
+    int       log_touch_active;
+    int       log_touch_moved;
+    int       log_touch_was_down;
+    double    log_touch_time;
+    float     log_touch_start_y;
+    int       log_touch_start_off;
     Rectangle log_box_rect;
     Rectangle log_modal_rect;
+    Rectangle dice_box_rect;
+    float     secondary_anim;   // 0 = secondary row hidden, 1 = shown
+    int       layout_cells;     // cells per board edge for HUD layout
 
     // token travel animation (visual only; GameState remains authoritative)
     TokenAnim token_anim[TOKEN_ANIM_CAP];
@@ -390,6 +399,7 @@ Renderer *renderer_create(int width, int height, const char *title,
     SetTextureFilter(r->fontTitle.texture, TEXTURE_FILTER_BILINEAR);
 
     r->local_seat = 0;
+    r->layout_cells = 11;
     g_web_renderer = r;
     return r;
 }
@@ -601,31 +611,65 @@ static void draw_text_crisp(Font font, const char *text, Vector2 pos,
     DrawTextEx(font, text, p, size, 1.0f, color);
 }
 
-static int draw_button_sz(Renderer *r, Rectangle rc, const char *label,
-                          float font_size, Color base_col, Color border_col, int enabled)
+static Color fade_col(Color c, float a)
 {
+    float f = clampf(a, 0.0f, 1.0f);
+    c.a = (unsigned char)((float)c.a * f);
+    return c;
+}
+
+static int draw_button_ex(Renderer *r, Rectangle rc, const char *label,
+                          float font_size, Color base_col, Color border_col,
+                          int enabled, float alpha)
+{
+    if (alpha <= 0.001f) return 0;
     Vector2 mp = GetMousePosition();
     int hov = enabled && CheckCollisionPointRec(mp, rc);
     float lift = hov ? -2.0f : 0.0f;
 
     DrawRectangleRounded((Rectangle){ rc.x + 3, rc.y + 4, rc.width, rc.height },
-                         0.22f, 6, Fade(BLACK, 0.42f));
+                         0.22f, 6, Fade(BLACK, 0.42f * alpha));
     Color fill = !enabled ? (Color){ 36, 40, 50, 210 }
                : hov ? ColorBrightness(base_col, 0.18f) : base_col;
     DrawRectangleRounded((Rectangle){ rc.x, rc.y + lift, rc.width, rc.height },
-                         0.22f, 6, fill);
+                         0.22f, 6, fade_col(fill, alpha));
     DrawRectangleRoundedLinesEx((Rectangle){ rc.x, rc.y + lift, rc.width, rc.height },
                                 0.22f, 6, hov ? 2.0f : 1.5f,
-                                enabled ? (hov ? WHITE : border_col) : GRAY);
+                                fade_col(enabled ? (hov ? WHITE : border_col) : GRAY,
+                                         alpha));
 
     Font f = pick_font(r, font_size);
     Vector2 ts = MeasureTextEx(f, label, font_size, 1.0f);
     draw_text_crisp(f, label,
                     (Vector2){ rc.x + (rc.width - ts.x) * 0.5f,
                                rc.y + lift + (rc.height - ts.y) * 0.5f },
-                    font_size, enabled ? WHITE : GRAY);
+                    font_size, fade_col(enabled ? WHITE : GRAY, alpha));
 
     return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+static int draw_button_sz(Renderer *r, Rectangle rc, const char *label,
+                          float font_size, Color base_col, Color border_col,
+                          int enabled)
+{
+    return draw_button_ex(r, rc, label, font_size, base_col, border_col,
+                          enabled, 1.0f);
+}
+
+static int draw_button_fit(Renderer *r, Rectangle rc, const char *label,
+                           float max_font, Color base_col, Color border_col,
+                           int enabled, float alpha)
+{
+    float fs = max_font;
+    float maxw = rc.width - 8.0f;
+    Font f = pick_font(r, fs);
+    Vector2 ts = MeasureTextEx(f, label, fs, 1.0f);
+    while (fs > 10.0f && ts.x > maxw) {
+        fs -= 1.0f;
+        f = pick_font(r, fs);
+        ts = MeasureTextEx(f, label, fs, 1.0f);
+    }
+    return draw_button_ex(r, rc, label, fs, base_col, border_col, enabled, alpha);
 }
 
 static int draw_button(Renderer *r, Rectangle rc, const char *label,
@@ -1301,91 +1345,235 @@ typedef struct {
     float x, y, w, h;
 } Rect;
 
-static void board_metrics(float *out_cw, float *out_ch)
+typedef struct {
+    int mode;       // 0 desktop, 1 portrait mobile, 2 landscape mobile
+    Rect board;     // full screen on desktop, square board area on mobile
+    Rect panel;     // mobile control panel
+    Rect log_box;
+    Rect dice_box;
+    Rect primary;
+    Rect secondary;
+    Rect bottom;
+} UiLayout;
+
+static float smooth_anim(float t)
+{
+    t = clampf(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static int is_touch_device(void)
+{
+#if defined(PLATFORM_WEB)
+    static int cached = -1;
+    if (cached < 0) {
+        cached = emscripten_run_script_int(
+            "((window.matchMedia&&window.matchMedia('(pointer: coarse)').matches)||"
+            "(navigator.maxTouchPoints>0&&/Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent)))?1:0");
+    }
+    return cached;
+#else
+    return 0;
+#endif
+}
+
+static int mobile_mode(void)
+{
+    int W = GetScreenWidth();
+    int H = GetScreenHeight();
+    if (W <= 0 || H <= 0) return 0;
+    if (H > W) return 1;
+    return is_touch_device() ? 2 : 0;
+}
+
+static float mobile_scale(void)
+{
+    int W = GetScreenWidth();
+    int H = GetScreenHeight();
+    float m = (float)(W < H ? W : H);
+    return clampf(m / 720.0f, 0.65f, 1.35f);
+}
+
+static void board_bounds(Rect *out)
 {
     float W = (float)GetScreenWidth();
     float H = (float)GetScreenHeight();
-    *out_cw = clampf(W * 0.092f, 68.0f, 118.0f);
-    *out_ch = clampf(H * 0.110f, 68.0f, 92.0f);
+    int mode = mobile_mode();
+    if (mode == 0) {
+        *out = (Rect){ 0.0f, 0.0f, W, H };
+        return;
+    }
+    float ms = mobile_scale();
+    float min_panel = 380.0f * ms;
+    if (mode == 1) {
+        float cap = H * 0.62f;
+        if (min_panel > cap) min_panel = cap;
+        float side = H - min_panel;
+        if (side > W) side = W;
+        if (side < 120.0f * ms) side = W < H ? W : H;
+        *out = (Rect){ (W - side) * 0.5f, 0.0f, side, side };
+    } else {
+        float cap = W * 0.62f;
+        if (min_panel > cap) min_panel = cap;
+        float side = W - min_panel;
+        if (side > H) side = H;
+        if (side < 120.0f * ms) side = W < H ? W : H;
+        *out = (Rect){ 0.0f, (H - side) * 0.5f, side, side };
+    }
 }
 
-static void board_inner_area(float *ix, float *iy, float *iw, float *ih)
+static void ui_layout(Renderer *r, UiLayout *L)
+{
+    memset(L, 0, sizeof *L);
+    board_bounds(&L->board);
+    L->mode = mobile_mode();
+    if (L->mode == 0) return;
+
+    float W = (float)GetScreenWidth();
+    float H = (float)GetScreenHeight();
+    if (L->mode == 1) {
+        float py = L->board.y + L->board.h;
+        L->panel = (Rect){ 0.0f, py, W, H - py };
+    } else {
+        float px = L->board.x + L->board.w;
+        L->panel = (Rect){ px, 0.0f, W - px, H };
+    }
+
+    float ms = mobile_scale();
+    float pad = 10.0f * ms;
+    float gap = 6.0f * ms;
+    float bottom_h = 46.0f * ms;
+    float primary_h = 54.0f * ms;
+    float secondary_h = 48.0f * ms;
+
+    float bottom_y = L->panel.y + L->panel.h - pad - bottom_h;
+    L->bottom = (Rect){ L->panel.x + pad, bottom_y,
+                        L->panel.w - 2.0f * pad, bottom_h };
+
+    float e = smooth_anim(r ? r->secondary_anim : 0.0f);
+    float off = (secondary_h + gap) * e;
+    float primary_y = bottom_y - gap - primary_h - off;
+    L->primary = (Rect){ L->panel.x + pad, primary_y,
+                         L->panel.w - 2.0f * pad, primary_h };
+    L->secondary = (Rect){ L->panel.x + pad, primary_y + primary_h + gap,
+                           L->panel.w - 2.0f * pad, secondary_h * e };
+
+    float log_top = L->panel.y + pad;
+    float log_bottom = primary_y - gap;
+    float log_h = log_bottom - log_top;
+    if (log_h < 40.0f * ms) log_h = 40.0f * ms;
+    L->log_box = (Rect){ L->panel.x + pad, log_top,
+                         L->panel.w - 2.0f * pad, log_h };
+
+    float dice_h = 84.0f * ms;
+    float dice_w = clampf(L->log_box.w * 0.32f, 120.0f * ms, 190.0f * ms);
+    if (dice_w > L->log_box.w - 20.0f * ms) dice_w = L->log_box.w - 20.0f * ms;
+    if (dice_w < 40.0f * ms) dice_w = 40.0f * ms;
+    L->dice_box = (Rect){ L->log_box.x + (L->log_box.w - dice_w) * 0.5f,
+                          L->log_box.y + L->log_box.h - dice_h - 6.0f * ms,
+                          dice_w, dice_h };
+}
+
+static int board_per_side(const Board *b)
+{
+    int n = b ? b->num_squares : 40;
+    int per_side = (n + 3) / 4;
+    if (per_side < 2) per_side = 2;
+    return per_side;
+}
+
+static void board_grid(const Board *b, float *ox, float *oy,
+                       float *cw, float *ch)
 {
     const float inset = 12.0f;
-    float cw, ch;
-    board_metrics(&cw, &ch);
-    *ix = inset + cw;
-    *iy = inset + ch;
-    *iw = (float)GetScreenWidth() - 2.0f * (*ix);
-    *ih = (float)GetScreenHeight() - 2.0f * (*iy);
+    Rect br;
+    board_bounds(&br);
+    int cells = board_per_side(b) + 1;
+    *ox = br.x + inset;
+    *oy = br.y + inset;
+    *cw = (br.w - inset * 2.0f) / (float)cells;
+    *ch = (br.h - inset * 2.0f) / (float)cells;
+}
+
+static void board_inner_area_cells(int cells, float *ix, float *iy,
+                                   float *iw, float *ih)
+{
+    const float inset = 12.0f;
+    Rect br;
+    board_bounds(&br);
+    float cw = (br.w - inset * 2.0f) / (float)cells;
+    float ch = (br.h - inset * 2.0f) / (float)cells;
+    *ix = br.x + inset + cw;
+    *iy = br.y + inset + ch;
+    *iw = br.w - inset * 2.0f - 2.0f * cw;
+    *ih = br.h - inset * 2.0f - 2.0f * ch;
+}
+
+static void board_inner_area(const Board *b, float *ix, float *iy,
+                             float *iw, float *ih)
+{
+    board_inner_area_cells(board_per_side(b) + 1, ix, iy, iw, ih);
 }
 
 static Rect square_rect(const Board *b, int sq, float inset)
 {
-    int n = b->num_squares;
-    float W = (float)GetScreenWidth() - inset * 2;
-    float H = (float)GetScreenHeight() - inset * 2;
-    int per_side = (n + 3) / 4;
-    if (per_side < 2) per_side = 2;
+    (void)inset;
+    float ox, oy, cw, ch;
+    board_grid(b, &ox, &oy, &cw, &ch);
+    int per_side = board_per_side(b);
+    int cells = per_side + 1;
     int side = sq / per_side;
-    int idx  = sq % per_side;
-
-    float cw, ch;
-    board_metrics(&cw, &ch);
-    float sw = (W - 2.0f * cw) / (float)(per_side - 1);
-    float sh = (H - 2.0f * ch) / (float)(per_side - 1);
-
+    int idx = sq % per_side;
+    int col, row;
     switch (side) {
-    case 0:
-        if (idx == 0) return (Rect){ inset + W - cw, inset + H - ch, cw, ch };
-        return (Rect){ inset + W - cw - idx * sw, inset + H - ch, sw, ch };
-    case 1:
-        if (idx == 0) return (Rect){ inset, inset + H - ch, cw, ch };
-        return (Rect){ inset, inset + H - ch - idx * sh, cw, sh };
-    case 2:
-        if (idx == 0) return (Rect){ inset, inset, cw, ch };
-        return (Rect){ inset + cw + (idx - 1) * sw, inset, sw, ch };
-    default:
-        if (idx == 0) return (Rect){ inset + W - cw, inset, cw, ch };
-        return (Rect){ inset + W - cw, inset + ch + (idx - 1) * sh, cw, sh };
+    case 0:  col = cells - 1 - idx; row = cells - 1; break;
+    case 1:  col = 0;               row = cells - 1 - idx; break;
+    case 2:  col = idx;             row = 0; break;
+    default: col = cells - 1;       row = idx; break;
     }
+    if (col < 0) col = 0;
+    if (col >= cells) col = cells - 1;
+    if (row < 0) row = 0;
+    if (row >= cells) row = cells - 1;
+    return (Rect){ ox + (float)col * cw, oy + (float)row * ch, cw, ch };
 }
 
 int renderer_square_at(const Board *b, float x, float y)
 {
     if (!b || b->num_squares < 4) return -1;
     const float inset = 12.0f;
-    float W = (float)GetScreenWidth() - inset * 2.0f;
-    float H = (float)GetScreenHeight() - inset * 2.0f;
-    if (x < inset || x > inset + W || y < inset || y > inset + H) return -1;
+    Rect br;
+    board_bounds(&br);
+    if (x < br.x + inset || x > br.x + br.w - inset ||
+        y < br.y + inset || y > br.y + br.h - inset)
+        return -1;
+    int per_side = board_per_side(b);
+    int cells = per_side + 1;
+    float ox, oy, cw, ch;
+    board_grid(b, &ox, &oy, &cw, &ch);
+    int col = (int)((x - ox) / cw);
+    int row = (int)((y - oy) / ch);
+    if (col < 0) col = 0;
+    if (col >= cells) col = cells - 1;
+    if (row < 0) row = 0;
+    if (row >= cells) row = cells - 1;
 
-    int n = b->num_squares;
-    int per_side = (n + 3) / 4;
-    if (per_side < 2) per_side = 2;
-    float cw, ch;
-    board_metrics(&cw, &ch);
-    float sw = (W - 2.0f * cw) / (float)(per_side - 1);
-    float sh = (H - 2.0f * ch) / (float)(per_side - 1);
-
-    int cand = -1;
-    if (y >= inset + H - ch) {
-        if (x >= inset + W - cw) cand = 0;
-        else if (x < inset + cw) cand = per_side;
-        else cand = 1 + (int)((inset + W - cw - x) / sw);
-    } else if (x <= inset + cw) {
-        if (y <= inset + ch) cand = 2 * per_side;
-        else cand = per_side + 1 + (int)((inset + H - ch - y) / sh);
-    } else if (y <= inset + ch) {
-        if (x >= inset + W - cw) cand = 3 * per_side;
-        else cand = 2 * per_side + 1 + (int)((x - (inset + cw)) / sw);
-    } else if (x >= inset + W - cw) {
-        cand = 3 * per_side + 1 + (int)((y - (inset + ch)) / sh);
+    int sq = -1;
+    if (row == cells - 1) {
+        if (col == 0) sq = per_side;
+        else if (col == cells - 1) sq = 0;
+        else sq = per_side - col;
+    } else if (col == 0) {
+        if (row == 0) sq = 2 * per_side;
+        else sq = per_side + (per_side - row);
+    } else if (row == 0) {
+        if (col == cells - 1) sq = 3 * per_side;
+        else sq = 2 * per_side + col;
+    } else if (col == cells - 1) {
+        sq = 3 * per_side + row;
     }
-
-    if (cand < 0 || cand >= n) return -1;
-    Rect rc = square_rect(b, cand, inset);
-    return (x >= rc.x && x <= rc.x + rc.w && y >= rc.y && y <= rc.y + rc.h)
-           ? cand : -1;
+    if (sq < 0 || sq >= b->num_squares) return -1;
+    return sq;
 }
 
 int renderer_deed_hit(const Renderer *r, float x, float y)
@@ -1486,6 +1674,7 @@ void renderer_draw_board(Renderer *r, const GameState *g, const Board *b,
     int H = GetScreenHeight();
 
     int nsq = b->num_squares;
+    r->layout_cells = board_per_side(b) + 1;
     int own_changed = (nsq != r->board_cache_nsq || !r->board_cache_own ||
                        memcmp(g->own, r->board_cache_own,
                               (size_t)nsq * sizeof(Ownership)) != 0);
@@ -1723,7 +1912,7 @@ void renderer_draw_players(Renderer *r, const GameState *g, uint16_t my_seat)
 {
     if (!r || !g || g->num_players == 0) return;
     float ix, iy, iw, ih;
-    board_inner_area(&ix, &iy, &iw, &ih);
+    board_inner_area(g->board, &ix, &iy, &iw, &ih);
     float right = ix + iw - 10.0f;
     float y = iy + 42.0f;
     float max_y = iy + ih - 54.0f;
@@ -1836,14 +2025,16 @@ void renderer_draw_prompt(Renderer *r, const GameState *g, uint16_t my_seat)
     }
     if (!prompt) return;
 
-    float W = (float)GetScreenWidth(), H = (float)GetScreenHeight();
+    Rect br;
+    board_bounds(&br);
     float size = 26.0f;
     Vector2 ts = MeasureTextEx(r->font, prompt, size, 1.0f);
-    while (size > 16.0f && ts.x > W - 40.0f) {
+    while (size > 16.0f && ts.x > br.w - 40.0f) {
         size -= 1.0f;
         ts = MeasureTextEx(r->font, prompt, size, 1.0f);
     }
-    Vector2 pos = { (W - ts.x) * 0.5f, (H - ts.y) * 0.5f };
+    Vector2 pos = { br.x + (br.w - ts.x) * 0.5f,
+                    br.y + (br.h - ts.y) * 0.5f };
     draw_text_crisp(pick_font(r, size), prompt, pos, size, YELLOW);
 }
 
@@ -1884,6 +2075,7 @@ int renderer_draw_auction(Renderer *r, const GameState *g, uint16_t my_seat)
     if (!r || !g || g->phase != PH_AUCTION) return 0;
     const SquareDef *q = &g->board->sq[g->auction_sq];
     float W = (float)GetScreenWidth(), H = (float)GetScreenHeight();
+    DrawRectangle(0, 0, (int)W, (int)H, Fade(BLACK, 0.45f));
     float cx = W * 0.5f, cy = H * 0.5f;
     float pw = 420.0f, ph = 260.0f;
     if (pw > W - 36.0f) pw = W - 36.0f;
@@ -2489,12 +2681,71 @@ int renderer_draw_trade(Renderer *r, const GameState *g, uint16_t my_seat,
     return 0;
 }
 
+typedef struct {
+    int code;
+    char label[32];
+    Color base;
+    Color border;
+} MobileBtn;
+
+static int collect_secondary_buttons(const GameState *g, uint16_t my_seat,
+                                     int inspect_sq, MobileBtn *out, int max)
+{
+    int n = 0;
+    if (!g || my_seat >= g->num_players || g->players[my_seat].bankrupt) return 0;
+    if (g->phase == PH_LOBBY || g->phase == PH_GAME_OVER) return 0;
+    if (g->current != my_seat) return 0;
+
+    if (inspect_sq >= 0 && inspect_sq < g->board->num_squares &&
+        g->own[inspect_sq].owner == my_seat + 1 &&
+        (g->phase == PH_ROLL || g->phase == PH_END_TURN || g->phase == PH_DEBT)) {
+        if (n < max && game_can_build(g, my_seat, inspect_sq)) {
+            out[n] = (MobileBtn){ .code = 13, .label = "Build",
+                                  .base = { 40, 120, 72, 245 }, .border = GOLD };
+            n++;
+        }
+        int sell_bld = game_can_sell(g, my_seat, inspect_sq);
+        int sell_prop = (g->own[inspect_sq].houses == 0);
+        if (n < max && (sell_bld || sell_prop)) {
+            out[n] = (MobileBtn){ .code = sell_bld ? 14 : 17, .label = "Sell",
+                                  .base = { 110, 74, 34, 245 }, .border = ORANGE };
+            n++;
+        }
+        if (n < max && game_can_mortgage(g, my_seat, inspect_sq)) {
+            out[n] = (MobileBtn){ .code = 15, .label = "Mort",
+                                  .base = { 90, 52, 92, 245 }, .border = LIGHTGRAY };
+            n++;
+        }
+        if (n < max && g->own[inspect_sq].mortgaged &&
+            g->players[my_seat].cash >= game_unmortgage_cost(g, inspect_sq)) {
+            out[n] = (MobileBtn){ .code = 16, .label = "Unmort",
+                                  .base = { 42, 92, 130, 245 }, .border = SKYBLUE };
+            n++;
+        }
+    }
+    if (g->phase == PH_ROLL && g->players[my_seat].in_jail) {
+        if (n < max && g->players[my_seat].jail_cards > 0) {
+            out[n] = (MobileBtn){ .code = 24, .label = "Use Jail Card",
+                                  .base = { 46, 130, 82, 255 }, .border = GOLD };
+            n++;
+        }
+        if (n < max && g->players[my_seat].cash >= g->rules.jail_fine) {
+            out[n] = (MobileBtn){ .code = 23,
+                                  .base = { 120, 82, 32, 255 }, .border = YELLOW };
+            snprintf(out[n].label, sizeof out[n].label, "Pay Fine $%d",
+                     g->rules.jail_fine);
+            n++;
+        }
+    }
+    return n;
+}
+
 int renderer_draw_action_bar(Renderer *r, const GameState *g, uint16_t my_seat,
                              int inspect_sq)
 {
     if (!r || !g || g->phase == PH_LOBBY || g->phase == PH_GAME_OVER) return 0;
     float ix, iy, iw, ih;
-    board_inner_area(&ix, &iy, &iw, &ih);
+    board_inner_area(g->board, &ix, &iy, &iw, &ih);
     int alive = (my_seat < g->num_players && !g->players[my_seat].bankrupt);
 
     // Top-right BG shader switcher
@@ -2502,6 +2753,99 @@ int renderer_draw_action_bar(Renderer *r, const GameState *g, uint16_t my_seat,
                        TextFormat("BG: %s", renderer_bg_pattern_name(r)),
                        17.0f, (Color){ 24, 34, 54, 210 }, SKYBLUE, 1))
         return 12;
+
+    UiLayout L;
+    ui_layout(r, &L);
+    if (L.mode != 0) {
+        float ms = mobile_scale();
+        float gap = 6.0f * ms;
+        int has_incoming = game_first_trade_to(g, my_seat) != NULL;
+
+        float bh = L.bottom.h - 8.0f * ms;
+        if (bh < 24.0f * ms) bh = 24.0f * ms;
+        float by = L.bottom.y + (L.bottom.h - bh) * 0.5f;
+        float bw = clampf(L.bottom.w * 0.28f, 90.0f * ms, 140.0f * ms);
+        if (draw_button_fit(r, (Rectangle){ L.bottom.x, by, bw, bh },
+                            has_incoming ? "Trade (!)" : "Trade", 18.0f * ms,
+                            has_incoming ? (Color){ 160, 118, 26, 255 }
+                                         : (Color){ 36, 74, 110, 240 },
+                            has_incoming ? GOLD : SKYBLUE, alive, 1.0f))
+            return 10;
+        if (draw_button_fit(r, (Rectangle){ L.bottom.x + L.bottom.w - bw, by, bw, bh },
+                            "Bankrupt", 18.0f * ms,
+                            (Color){ 120, 38, 44, 240 }, RED, alive, 1.0f))
+            return 11;
+
+        int own_turn = (g->current == my_seat);
+        if (alive && own_turn) {
+            float pbh = L.primary.h - 10.0f * ms;
+            float pby = L.primary.y + (L.primary.h - pbh) * 0.5f;
+            float pcx = L.primary.x + L.primary.w * 0.5f;
+            float pbw = clampf(L.primary.w * 0.42f, 110.0f * ms, 220.0f * ms);
+            if (g->phase == PH_ROLL) {
+                if (draw_button_fit(r, (Rectangle){ pcx - pbw * 0.5f, pby, pbw, pbh },
+                                    "ROLL DICE", 19.0f * ms,
+                                    (Color){ 36, 98, 66, 240 }, GOLD, 1, 1.0f))
+                    return 26;
+            } else if (g->phase == PH_BUY) {
+                int32_t price = g->board->sq[g->players[my_seat].pos].price;
+                int can_buy = g->players[my_seat].cash >= price;
+                float two_w = clampf((L.primary.w - 3.0f * gap) * 0.5f,
+                                     100.0f * ms, 200.0f * ms);
+                float total = two_w * 2.0f + gap;
+                float x0 = pcx - total * 0.5f;
+                if (draw_button_fit(r, (Rectangle){ x0, pby, two_w, pbh },
+                                    TextFormat("Buy $%d", price), 19.0f * ms,
+                                    (Color){ 46, 130, 82, 255 }, GOLD, can_buy, 1.0f))
+                    return 20;
+                if (draw_button_fit(r, (Rectangle){ x0 + two_w + gap, pby, two_w, pbh },
+                                    g->rules.auction_on_decline ? "Auction" : "Decline",
+                                    19.0f * ms, (Color){ 110, 44, 48, 255 }, RED, 1, 1.0f))
+                    return 21;
+            } else if (g->phase == PH_END_TURN) {
+                if (draw_button_fit(r, (Rectangle){ pcx - pbw * 0.5f, pby, pbw, pbh },
+                                    "End Turn", 19.0f * ms,
+                                    (Color){ 42, 92, 130, 255 }, GOLD, 1, 1.0f))
+                    return 22;
+            } else if (g->phase == PH_CARD) {
+                if (draw_button_fit(r, (Rectangle){ pcx - pbw * 0.5f, pby, pbw, pbh },
+                                    "Continue", 19.0f * ms,
+                                    (Color){ 46, 130, 82, 255 }, GOLD, 1, 1.0f))
+                    return 25;
+            }
+        }
+
+        if (r->secondary_anim > 0.01f) {
+            MobileBtn btns[8];
+            int nb = collect_secondary_buttons(g, my_seat, inspect_sq, btns, 8);
+            float e = smooth_anim(r->secondary_anim);
+            float alpha = clampf((e - 0.08f) / 0.55f, 0.0f, 1.0f);
+            if (nb > 0 && alpha > 0.001f && L.secondary.h > 2.0f * ms) {
+                float sh = L.secondary.h;
+                float sbh = sh - 4.0f * ms;
+                if (sbh < 2.0f * ms) sbh = 2.0f * ms;
+                float sby = L.secondary.y + (sh - sbh) * 0.5f;
+                float ngap = 6.0f * ms;
+                float sbw = (L.secondary.w - ngap * (float)(nb - 1)) / (float)nb;
+                float capw = 140.0f * ms;
+                float total = L.secondary.w;
+                if (sbw > capw) {
+                    sbw = capw;
+                    total = sbw * (float)nb + ngap * (float)(nb - 1);
+                }
+                if (sbw < 20.0f * ms) sbw = 20.0f * ms;
+                float sx = L.secondary.x + (L.secondary.w - total) * 0.5f;
+                float fs = 17.0f * ms * (0.55f + 0.45f * e);
+                for (int i = 0; i < nb; i++) {
+                    Rectangle brc = { sx + (float)i * (sbw + ngap), sby, sbw, sbh };
+                    if (draw_button_fit(r, brc, btns[i].label, fs,
+                                        btns[i].base, btns[i].border, 1, alpha))
+                        return btns[i].code;
+                }
+            }
+        }
+        return 0;
+    }
 
     int has_incoming = game_first_trade_to(g, my_seat) != NULL;
     float barY = iy + ih - 42.0f;
@@ -2655,9 +2999,10 @@ static void draw_die_3d(float cx, float cy, float sz, float z,
     }
 }
 
-void renderer_draw_game_over(Renderer *r, const GameState *g)
+int renderer_draw_game_over(Renderer *r, const GameState *g)
 {
-    if (!r || !g || g->phase != PH_GAME_OVER) return;
+    if (!r || !g || g->phase != PH_GAME_OVER) return 0;
+    int mobile = mobile_mode() != 0;
 
     float W = (float)GetScreenWidth(), H = (float)GetScreenHeight();
     DrawRectangle(0, 0, (int)W, (int)H, Fade(BLACK, 0.72f));
@@ -2689,10 +3034,19 @@ void renderer_draw_game_over(Renderer *r, const GameState *g)
         draw_text_crisp(r->fontSmall, worth,
                         (Vector2){ (W - ns.x) * 0.5f, py + 122.0f }, 18.0f, SKYBLUE);
     }
-    const char *hint = "Press ESC to return to the menu";
-    Vector2 hs = MeasureTextEx(r->fontSmall, hint, 18.0f, 1.0f);
+    const char *hint = mobile ? "Touch anywhere to return to main menu"
+                              : "Press ESC to return to the menu";
+    float hsize = 18.0f;
+    Vector2 hs = MeasureTextEx(r->fontSmall, hint, hsize, 1.0f);
+    while (hsize > 13.0f && hs.x > pw - 32.0f) {
+        hsize -= 1.0f;
+        hs = MeasureTextEx(r->fontSmall, hint, hsize, 1.0f);
+    }
     draw_text_crisp(r->fontSmall, hint,
-                    (Vector2){ (W - hs.x) * 0.5f, py + ph - 36.0f }, 18.0f, LIGHTGRAY);
+                    (Vector2){ px + (pw - hs.x) * 0.5f, py + ph - 36.0f },
+                    hsize, LIGHTGRAY);
+
+    return mobile && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 
 int renderer_draw_bankrupt_confirm(Renderer *r)
@@ -2737,12 +3091,29 @@ int renderer_draw_dice(Renderer *r, const GameState *g, int can_roll)
     int d1 = r->dice_shown[1] ? r->dice_shown[1] : (g->dice[1] ? g->dice[1] : 4);
     int has_rolled_ever = (r->dice_shown[0] != 0 || g->dice[0] != 0);
 
-    float ix, iy, iw, ih;
-    board_inner_area(&ix, &iy, &iw, &ih);
-    float base_cx = ix + iw * 0.5f;
-    float base_cy = iy + ih - (iw < 800.0f ? 225.0f : 142.0f);
+    UiLayout L;
+    ui_layout(r, &L);
+    int mobile = (L.mode != 0);
+    float ms = mobile_scale();
+    float ix = 0.0f, iy = 0.0f, iw = 0.0f, ih = 0.0f;
+    float base_cx, base_cy, die_sz, die_sep;
+    Rectangle hitbox;
+    if (mobile) {
+        base_cx = L.dice_box.x + L.dice_box.w * 0.5f;
+        base_cy = L.dice_box.y + L.dice_box.h * 0.5f;
+        die_sz = clampf(L.dice_box.h * 0.50f, 26.0f * ms, 44.0f * ms);
+        die_sep = die_sz * 0.70f;
+        hitbox = (Rectangle){ L.dice_box.x, L.dice_box.y,
+                              L.dice_box.w, L.dice_box.h };
+    } else {
+        board_inner_area(g->board, &ix, &iy, &iw, &ih);
+        base_cx = ix + iw * 0.5f;
+        base_cy = iy + ih - (iw < 800.0f ? 225.0f : 142.0f);
+        die_sz = 40.0f;
+        die_sep = 28.0f;
+        hitbox = (Rectangle){ base_cx - 72.0f, base_cy - 34.0f, 144.0f, 96.0f };
+    }
 
-    Rectangle hitbox = { base_cx - 72.0f, base_cy - 34.0f, 144.0f, 96.0f };
     Vector2 mp = GetMousePosition();
     int hovered = can_roll && CheckCollisionPointRec(mp, hitbox);
 
@@ -2778,20 +3149,31 @@ int renderer_draw_dice(Renderer *r, const GameState *g, int can_roll)
         ang1 = 4.0f;
     }
 
-    if (has_rolled_ever || can_roll) {
-        DrawRectangleRounded((Rectangle){ base_cx - 66, base_cy - 28, 132, 62 },
-                             0.25f, 6, Fade(BLACK, hovered ? 0.42f : 0.26f));
-        DrawRectangleRoundedLinesEx((Rectangle){ base_cx - 66, base_cy - 28, 132, 62 },
-                                    0.25f, 6, hovered ? 2.0f : 1.0f,
+    if (mobile || has_rolled_ever || can_roll) {
+        Rectangle container;
+        float roundness;
+        if (mobile) {
+            container = (Rectangle){ L.dice_box.x, L.dice_box.y,
+                                     L.dice_box.w, L.dice_box.h };
+            roundness = 0.18f;
+        } else {
+            container = (Rectangle){ base_cx - 66, base_cy - 28, 132, 62 };
+            roundness = 0.25f;
+        }
+        DrawRectangleRounded(container, roundness, 6,
+                             Fade(BLACK, hovered ? 0.42f : 0.26f));
+        DrawRectangleRoundedLinesEx(container, roundness, 6,
+                                    hovered ? 2.0f : 1.0f,
                                     hovered ? GOLD : Fade(WHITE, 0.22f));
 
         int dbl = (r->dice_anim <= 0.0f && has_rolled_ever && d0 == d1);
-        draw_die_3d(base_cx - 28.0f + ox0, base_cy + 2.0f, 40.0f, z0, sx0, sy0, ang0,
-                    d0, dbl, hovered);
-        draw_die_3d(base_cx + 28.0f + ox1, base_cy + 2.0f, 40.0f, z1, sx1, sy1, ang1,
-                    d1, dbl, hovered);
+        float dy = mobile ? 0.0f : 2.0f;
+        draw_die_3d(base_cx - die_sep + ox0, base_cy + dy, die_sz, z0, sx0, sy0,
+                    ang0, d0, dbl, hovered);
+        draw_die_3d(base_cx + die_sep + ox1, base_cy + dy, die_sz, z1, sx1, sy1,
+                    ang1, d1, dbl, hovered);
 
-        if (can_roll) {
+        if (!mobile && can_roll) {
             Rectangle pill = { base_cx - 58.0f, base_cy + 40.0f, 116.0f, 26.0f };
             Color pbg = hovered ? (Color){ 64, 150, 96, 255 } : (Color){ 36, 98, 66, 235 };
             DrawRectangleRounded(pill, 0.4f, 4, pbg);
@@ -2918,7 +3300,7 @@ void renderer_draw_deed_overlay(Renderer *r, const GameState *g, const Board *b,
     float h = (float)DEED_H * scale;
 
     float ix, iy, iw, ih;
-    board_inner_area(&ix, &iy, &iw, &ih);
+    board_inner_area(g->board, &ix, &iy, &iw, &ih);
     float rest_cx = (iw >= 700.0f) ? (ix + 24.0f + (float)DEED_W * 0.5f) : (ix + iw * 0.5f);
     float rest_cy = iy + ih * 0.5f - 10.0f;
     float cx = rest_cx - (1.0f - e) * 65.0f;
@@ -2994,11 +3376,169 @@ void renderer_draw_card_anim(Renderer *r, const GameState *g)
               22.0f, WHITE);
 }
 
-int renderer_draw_event_log(Renderer *r)
+int renderer_draw_event_log(Renderer *r, const GameState *g, uint16_t my_seat,
+                            int inspect_sq, int interactive)
 {
     if (!r) return 0;
+
+    if (mobile_mode() != 0) {
+        MobileBtn tmp[8];
+        int need_secondary = collect_secondary_buttons(g, my_seat, inspect_sq,
+                                                       tmp, 8) > 0;
+        float target = need_secondary ? 1.0f : 0.0f;
+        float k = 1.0f - expf(-14.0f * r->dt);
+        r->secondary_anim += (target - r->secondary_anim) * k;
+        if (fabsf(target - r->secondary_anim) < 0.002f)
+            r->secondary_anim = target;
+        r->secondary_anim = clampf(r->secondary_anim, 0.0f, 1.0f);
+        if (!interactive) {
+            r->log_dragging = 0;
+            r->log_touch_active = 0;
+            r->log_touch_was_down = GetTouchPointCount() > 0;
+        }
+
+        UiLayout L;
+        ui_layout(r, &L);
+        float ms = mobile_scale();
+        Rect panel = L.panel;
+        DrawRectangleRounded((Rectangle){ panel.x, panel.y, panel.w, panel.h },
+                             0.03f, 6, Fade(BLACK, 0.28f));
+        DrawRectangleRoundedLinesEx((Rectangle){ panel.x, panel.y, panel.w, panel.h },
+                                    0.03f, 6, 1.0f, Fade(WHITE, 0.12f));
+
+        Rectangle box = { L.log_box.x, L.log_box.y, L.log_box.w, L.log_box.h };
+        Rectangle dice_rect = { L.dice_box.x, L.dice_box.y,
+                                L.dice_box.w, L.dice_box.h };
+        r->log_box_rect = box;
+        r->dice_box_rect = dice_rect;
+
+        float header_h = 24.0f * ms;
+        float rows_top = box.y + header_h + 2.0f * ms;
+        float rows_bottom = dice_rect.y - 4.0f * ms;
+        float row_h = 20.0f * ms;
+        int rows = (int)((rows_bottom - rows_top) / row_h);
+        if (rows < 1) rows = 1;
+        int max_off = r->log_count > rows ? r->log_count - rows : 0;
+
+        Vector2 mp = GetMousePosition();
+        int touch_n = GetTouchPointCount();
+        int touch_down = touch_n > 0;
+        Vector2 tp = touch_down ? GetTouchPosition(0) : mp;
+        if (touch_down || r->log_touch_active) r->log_touch_time = r->time;
+        int recent_touch = (r->log_touch_time > 0.0 &&
+                            (r->time - r->log_touch_time) < 0.35);
+        int use_touch = touch_down || r->log_touch_active || recent_touch;
+        Vector2 pp = use_touch ? tp : mp;
+        int mouse_down = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+        int mouse_pressed = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+        int pointer_down = use_touch ? touch_down : mouse_down;
+        int pointer_pressed = use_touch
+                            ? (touch_down && !r->log_touch_was_down)
+                            : mouse_pressed;
+        int hov = interactive && CheckCollisionPointRec(pp, box);
+        int dice_roll = g && my_seat < g->num_players &&
+                        !g->players[my_seat].bankrupt &&
+                        g->phase == PH_ROLL && g->current == my_seat;
+        int in_dice = dice_roll && CheckCollisionPointRec(pp, dice_rect);
+
+        float track_x = box.x + box.width - 11.0f * ms;
+        float track_y = rows_top;
+        float track_w = 5.0f * ms;
+        float track_h = rows_bottom - rows_top;
+        if (track_h < 10.0f * ms) track_h = 10.0f * ms;
+        Rectangle trackHit = { box.x + box.width - 20.0f * ms, track_y - 2.0f * ms,
+                               20.0f * ms, track_h + 4.0f * ms };
+        int in_track = interactive && (max_off > 0) &&
+                       CheckCollisionPointRec(pp, trackHit);
+
+        if (interactive && hov && !in_dice) {
+            float wheel = GetMouseWheelMove();
+            if (wheel > 0.0f) r->log_offset++;
+            else if (wheel < 0.0f) r->log_offset--;
+        }
+
+        float thumb_frac = (r->log_count > 0)
+                         ? clampf((float)rows / (float)r->log_count, 0.18f, 1.0f)
+                         : 1.0f;
+        float thumb_h = track_h * thumb_frac;
+
+        if (interactive && !use_touch && in_track && mouse_pressed)
+            r->log_dragging = 1;
+        if (!mouse_down)
+            r->log_dragging = 0;
+
+        if (interactive && r->log_dragging && max_off > 0 && track_h > thumb_h) {
+            float f = clampf((mp.y - track_y - thumb_h * 0.5f) / (track_h - thumb_h),
+                             0.0f, 1.0f);
+            r->log_offset = (int)((1.0f - f) * (float)max_off + 0.5f);
+        }
+
+        int clicked = 0;
+        int in_scroll_area = hov && !in_dice && !(in_track && !use_touch);
+        if (interactive && in_scroll_area && pointer_pressed) {
+            r->log_touch_active = 1;
+            r->log_touch_moved = 0;
+            r->log_touch_start_y = pp.y;
+            r->log_touch_start_off = r->log_offset;
+        }
+        if (interactive && r->log_touch_active) {
+            if (pointer_down) {
+                float dy = pp.y - r->log_touch_start_y;
+                if (fabsf(dy) > 6.0f * ms) r->log_touch_moved = 1;
+                if (r->log_touch_moved) {
+                    int delta = (int)(dy / row_h);
+                    r->log_offset = r->log_touch_start_off + delta;
+                }
+            } else {
+                if (!r->log_touch_moved) clicked = 1;
+                r->log_touch_active = 0;
+            }
+        }
+        r->log_touch_was_down = touch_down;
+
+        if (r->log_offset < 0) r->log_offset = 0;
+        if (r->log_offset > max_off) r->log_offset = max_off;
+
+        DrawRectangleRounded(box, 0.06f, 6, Fade(BLACK, 0.58f));
+        DrawRectangleRoundedLinesEx(box, 0.06f, 6, 1.0f,
+                                    hov ? Fade(GOLD, 0.65f) : Fade(WHITE, 0.25f));
+        draw_text_crisp(r->fontSmall, "LOG",
+                        (Vector2){ box.x + 10.0f * ms, box.y + 5.0f * ms },
+                        16.0f * ms, GOLD);
+
+        DrawRectangleRounded((Rectangle){ track_x, track_y, track_w, track_h },
+                             0.9f, 4, Fade(WHITE, 0.12f));
+        if (max_off > 0) {
+            float top_frac = 1.0f - (float)r->log_offset / (float)max_off;
+            float thumb_y = track_y + top_frac * (track_h - thumb_h);
+            Color thumb_col = (r->log_dragging || in_track) ? GOLD : Fade(SKYBLUE, 0.85f);
+            DrawRectangleRounded((Rectangle){ track_x, thumb_y, track_w, thumb_h },
+                                 0.9f, 4, thumb_col);
+        } else {
+            DrawRectangleRounded((Rectangle){ track_x, track_y, track_w, track_h },
+                                 0.9f, 4, Fade(WHITE, 0.22f));
+        }
+
+        float y = rows_top;
+        if (r->log_count == 0) {
+            draw_text_crisp(r->fontSmall, "(no events yet)",
+                            (Vector2){ box.x + 10.0f * ms, y }, 16.0f * ms, GRAY);
+        } else {
+            int end = r->log_count - r->log_offset;
+            int start = end - rows;
+            if (start < 0) start = 0;
+            for (int i = start; i < end; i++) {
+                draw_text_fit(r, r->log[i].text,
+                              (Vector2){ box.x + 10.0f * ms, y },
+                              box.width - 30.0f * ms, 17.0f * ms, r->log[i].color);
+                y += row_h;
+            }
+        }
+        return clicked;
+    }
+
     float ix, iy, iw, ih;
-    board_inner_area(&ix, &iy, &iw, &ih);
+    board_inner_area(g ? g->board : NULL, &ix, &iy, &iw, &ih);
 
     float bw = clampf(iw * 0.22f, 175.0f, 235.0f);
     float row_h = 20.0f;
@@ -3007,10 +3547,11 @@ int renderer_draw_event_log(Renderer *r)
     r->log_box_rect = box;
 
     Vector2 mp = GetMousePosition();
-    int hov = CheckCollisionPointRec(mp, box);
+    int hov = interactive && CheckCollisionPointRec(mp, box);
+    if (!interactive) r->log_dragging = 0;
 
     int max_off = r->log_count > LOG_BOX_ROWS ? r->log_count - LOG_BOX_ROWS : 0;
-    if (hov) {
+    if (interactive && hov) {
         float wheel = GetMouseWheelMove();
         if (wheel > 0.0f) r->log_offset++;
         else if (wheel < 0.0f) r->log_offset--;
@@ -3022,19 +3563,20 @@ int renderer_draw_event_log(Renderer *r)
     float track_h = box.height - 34.0f;
     Rectangle trackHit = { box.x + box.width - 20.0f, track_y - 2.0f,
                            20.0f, track_h + 4.0f };
-    int in_track = (max_off > 0) && CheckCollisionPointRec(mp, trackHit);
+    int in_track = interactive && (max_off > 0) &&
+                   CheckCollisionPointRec(mp, trackHit);
 
     float thumb_frac = (r->log_count > 0)
                      ? clampf((float)LOG_BOX_ROWS / (float)r->log_count, 0.18f, 1.0f)
                      : 1.0f;
     float thumb_h = track_h * thumb_frac;
 
-    if (in_track && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+    if (interactive && in_track && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
         r->log_dragging = 1;
     if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT))
         r->log_dragging = 0;
 
-    if (r->log_dragging && max_off > 0 && track_h > thumb_h) {
+    if (interactive && r->log_dragging && max_off > 0 && track_h > thumb_h) {
         float f = clampf((mp.y - track_y - thumb_h * 0.5f) / (track_h - thumb_h),
                          0.0f, 1.0f);
         r->log_offset = (int)((1.0f - f) * (float)max_off + 0.5f);
@@ -3079,7 +3621,8 @@ int renderer_draw_event_log(Renderer *r)
         }
     }
 
-    return hov && !in_track && !r->log_dragging && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    return interactive && hov && !in_track && !r->log_dragging &&
+           IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 
 int renderer_draw_log_modal(Renderer *r)
@@ -3164,7 +3707,7 @@ void renderer_draw_ping(Renderer *r, int ping_ms)
 {
     if (!r || ping_ms < 0) return;
     float ix, iy, iw, ih;
-    board_inner_area(&ix, &iy, &iw, &ih);
+    board_inner_area_cells(r->layout_cells, &ix, &iy, &iw, &ih);
     Color col = ping_ms < 60 ? GREEN : (ping_ms < 150 ? YELLOW : RED);
     draw_text_crisp(r->fontSmall, TextFormat("PING: %d ms", ping_ms),
                     (Vector2){ ix + iw - 265.0f, iy + 10.0f },
@@ -3176,7 +3719,7 @@ void renderer_draw_timers(Renderer *r, int turn_rem_ms, int turn_limit_ms,
 {
     if (!r) return;
     float ix, iy, iw, ih;
-    board_inner_area(&ix, &iy, &iw, &ih);
+    board_inner_area_cells(r->layout_cells, &ix, &iy, &iw, &ih);
     float cx = ix + iw * 0.5f;
     float ty = iy + (iw < 800.0f ? 36.0f : 10.0f);
     if (bid_rem_ms >= 0) {
@@ -3200,18 +3743,21 @@ void renderer_draw_timers(Renderer *r, int turn_rem_ms, int turn_limit_ms,
 int renderer_draw_controls_help(Renderer *r, int visible)
 {
     if (!r) return 0;
-    float ix, iy, iw, ih;
-    board_inner_area(&ix, &iy, &iw, &ih);
-    Rectangle chip = { ix + 10.0f, iy + 6.0f, 134.0f, 26.0f };
-    int hov = CheckCollisionPointRec(GetMousePosition(), chip);
-    DrawRectangleRounded(chip, 0.35f, 4,
-                         Fade(BLACK, hov ? 0.65f : 0.40f));
-    DrawRectangleRoundedLinesEx(chip, 0.35f, 4, 1.0f,
-                                hov ? GOLD : Fade(WHITE, 0.35f));
-    draw_text_crisp(r->fontSmall, "[H] Controls",
-                    (Vector2){ chip.x + 10.0f, chip.y + 4.0f },
-                    17.0f, hov ? GOLD : LIGHTGRAY);
-    int toggled = hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    int toggled = 0;
+    if (mobile_mode() == 0) {
+        float ix, iy, iw, ih;
+        board_inner_area_cells(r->layout_cells, &ix, &iy, &iw, &ih);
+        Rectangle chip = { ix + 10.0f, iy + 6.0f, 134.0f, 26.0f };
+        int hov = CheckCollisionPointRec(GetMousePosition(), chip);
+        DrawRectangleRounded(chip, 0.35f, 4,
+                             Fade(BLACK, hov ? 0.65f : 0.40f));
+        DrawRectangleRoundedLinesEx(chip, 0.35f, 4, 1.0f,
+                                    hov ? GOLD : Fade(WHITE, 0.35f));
+        draw_text_crisp(r->fontSmall, "[H] Controls",
+                        (Vector2){ chip.x + 10.0f, chip.y + 4.0f },
+                        17.0f, hov ? GOLD : LIGHTGRAY);
+        toggled = hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    }
 
     if (!visible) return toggled;
 
