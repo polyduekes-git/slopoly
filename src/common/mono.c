@@ -26,6 +26,68 @@ void mono_str_copy(char *dst, size_t cap, const char *src)
     dst[i] = '\0';
 }
 
+void mono_normalize_room(const char *in, char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    size_t o = 0;
+    if (in) {
+        for (; *in && o + 1 < cap; in++) {
+            unsigned char c = (unsigned char)*in;
+            if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '_')
+                out[o++] = (char)c;
+        }
+    }
+    out[o] = '\0';
+}
+
+void mono_split_room_target(const char *target, char *clean, size_t ccap,
+                            char *room, size_t rcap)
+{
+    if (ccap) clean[0] = '\0';
+    if (room && rcap) room[0] = '\0';
+    if (!target) return;
+    const char *rq = strstr(target, "room=");
+    if (rq) {
+        rq += 5;
+        char tmp[64];
+        size_t o = 0;
+        while (*rq && *rq != '&' && *rq != '#' && *rq != '/' &&
+               *rq != ' ' && *rq != '\t' && o + 1 < sizeof tmp)
+            tmp[o++] = *rq++;
+        tmp[o] = '\0';
+        if (room && rcap) mono_normalize_room(tmp, room, rcap);
+        mono_str_copy(clean, ccap, target);
+        return;
+    }
+    int scheme = (strncmp(target, "ws://", 5) == 0 ||
+                  strncmp(target, "wss://", 6) == 0 ||
+                  strncmp(target, "http://", 7) == 0 ||
+                  strncmp(target, "https://", 8) == 0);
+    if (!scheme) {
+        const char *slash = strchr(target, '/');
+        if (slash) {
+            size_t n = (size_t)(slash - target);
+            if (n >= ccap) n = ccap ? ccap - 1 : 0;
+            if (ccap) {
+                memcpy(clean, target, n);
+                clean[n] = '\0';
+            }
+            char tmp[64];
+            size_t o = 0;
+            const char *p = slash + 1;
+            while (*p && *p != '?' && *p != '#' && *p != ' ' &&
+                   *p != '\t' && o + 1 < sizeof tmp)
+                tmp[o++] = *p++;
+            tmp[o] = '\0';
+            if (room && rcap) mono_normalize_room(tmp, room, rcap);
+            return;
+        }
+    }
+    mono_str_copy(clean, ccap, target);
+}
+
 static const char ROOM_ALPHA[33] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
 static int room_alpha_val(char ch)

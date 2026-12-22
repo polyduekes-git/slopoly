@@ -48,6 +48,26 @@ static void pump(Session *host, Session *client, int rounds)
     }
 }
 
+typedef struct { Session *sess; } SharedSrv;
+
+static void shared_open(void *ctx, uint32_t conn)
+{
+    SharedSrv *r = ctx;
+    if (r->sess) session_host_conn_open(r->sess, conn);
+}
+
+static void shared_close(void *ctx, uint32_t conn)
+{
+    SharedSrv *r = ctx;
+    if (r->sess) session_host_conn_close(r->sess, conn);
+}
+
+static void shared_message(void *ctx, uint32_t conn, const uint8_t *d, size_t n)
+{
+    SharedSrv *r = ctx;
+    if (r->sess) session_host_conn_message(r->sess, conn, d, n);
+}
+
 static int same_money(const GameState *g1, const GameState *g2)
 {
     if (g1->num_players != g2->num_players) return 0;
@@ -316,6 +336,104 @@ int main(void)
     CHECK(session_game(cb)->current == session_seat(cb) ||
           session_game(cb)->current == 0,
           "N2 local seat matches a valid turn seat");
+
+    // --- shared-server host session (dedicated room) -------------------------
+    SharedSrv shr = { NULL };
+    ServerCallbacks scbs = {
+        .on_open = shared_open,
+        .on_close = shared_close,
+        .on_message = shared_message,
+        .ctx = &shr,
+    };
+    MonoStatus serr;
+    NetServer *snet = net_server_create("127.0.0.1", 59997, &scbs, &serr);
+    FATAL(snet != NULL, "shared net server creates");
+    Board *sb = board_classic();
+    GameRules srules = game_rules_default();
+    Session *shost = session_create_host_shared(sb, &srules, snet, NULL, &serr);
+    FATAL(shost != NULL, "shared host session creates");
+    shr.sess = shost;
+
+    HookLog shlog = { 0 }, sglog = { 0 };
+    SessionHooks shh = { on_applied, on_conn, &shlog };
+    SessionHooks sgh = { on_applied, on_conn, &sglog };
+    Session *scli = session_create_client("127.0.0.1:59997/TESTROOM", &shh, &serr);
+    FATAL(scli != NULL, "shared room host client creates");
+    CHECK(strcmp(session_room(scli), "TESTROOM") == 0,
+          "client target room suffix parsed");
+    CHECK(session_client_set_name(scli, "RoomHost") == MONO_OK,
+          "shared room host name set");
+    for (int i = 0; i < 400; i++) {
+        session_tick(scli, 1);
+        net_server_poll(snet, 1);
+        session_tick(shost, 0);
+    }
+    CHECK(session_state(scli) == SS_ACTIVE, "shared room host active");
+    CHECK(session_seat(scli) == 0, "shared room host seat 0");
+    CHECK(session_is_host(scli), "shared room host flagged host");
+    CHECK(session_game(scli) && session_game(scli)->num_players == 1,
+          "shared room has host player");
+
+    Action rbot = { .type = ACT_ADD_BOT };
+    snprintf(rbot.u.name, sizeof rbot.u.name, "RoomBot");
+    CHECK(session_submit(scli, &rbot) == MONO_OK, "room host queues add-bot");
+    for (int i = 0; i < 200; i++) {
+        session_tick(scli, 1);
+        net_server_poll(snet, 1);
+        session_tick(shost, 0);
+    }
+    CHECK(session_game(scli)->num_players == 2,
+          "dedicated host add-bot allowed over network");
+
+    Session *sguest = session_create_client("127.0.0.1:59997?room=testroom",
+                                            &sgh, &serr);
+    FATAL(sguest != NULL, "shared room guest client creates");
+    CHECK(strcmp(session_room(sguest), "TESTROOM") == 0,
+          "query room code parsed/normalized");
+    CHECK(session_client_set_name(sguest, "RoomGuest") == MONO_OK,
+          "shared room guest name set");
+    for (int i = 0; i < 400; i++) {
+        session_tick(scli, 1);
+        session_tick(sguest, 1);
+        net_server_poll(snet, 1);
+        session_tick(shost, 0);
+    }
+    CHECK(session_state(sguest) == SS_ACTIVE && session_seat(sguest) == 2,
+          "shared room guest active seat 2");
+    CHECK(!session_is_host(sguest), "shared room guest not host");
+    CHECK(session_game(sguest) && session_game(sguest)->num_players == 3,
+          "shared room guest sees three players");
+
+    Action gstart = { .type = ACT_START, .player = 0 };
+    CHECK(session_submit(sguest, &gstart) == MONO_OK, "guest queues start");
+    for (int i = 0; i < 100; i++) {
+        session_tick(scli, 1);
+        session_tick(sguest, 1);
+        net_server_poll(snet, 1);
+        session_tick(shost, 0);
+    }
+    CHECK(session_game(shost)->phase == PH_LOBBY,
+          "guest start rejected on shared host");
+
+    CHECK(session_submit(scli, &gstart) == MONO_OK, "host queues start");
+    for (int i = 0; i < 200; i++) {
+        session_tick(scli, 1);
+        session_tick(sguest, 1);
+        net_server_poll(snet, 1);
+        session_tick(shost, 0);
+    }
+    CHECK(session_game(shost)->phase != PH_LOBBY,
+          "host start accepted on shared host");
+    CHECK(session_game(sguest)->phase == session_game(shost)->phase,
+          "shared room guest sees game start");
+
+    session_destroy(sguest);
+    session_destroy(scli);
+    for (int i = 0; i < 40; i++) net_server_poll(snet, 2);
+    session_destroy(shost);
+    shr.sess = NULL;
+    net_server_destroy(snet);
+    board_free(sb);
 
 fail:
     session_destroy(cb);

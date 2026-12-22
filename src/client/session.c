@@ -49,9 +49,13 @@ struct Session {
     uint16_t      seat;
     uint64_t      reconnect_token;   // client: token from WELCOME
     char          client_name[MONO_NAME_LEN];
+    char          client_room[MONO_ROOM_LEN];
+    int           is_host;           // client: WELCOME says this seat is host
 
     // host
     NetServer    *server;
+    int           server_owned;      // 0 when attached to a shared server
+    int           dedicated;         // dedicated server room: seat 0 may send host actions
     int           max_players;       // host lobby seat cap (default 8)
     HostConn     *hconns;
     int           n_hconns, cap_hconns;
@@ -621,8 +625,10 @@ static void host_on_message(void *ctx, uint32_t conn, const uint8_t *data, size_
     case MSG_HELLO: {
         uint16_t version;
         char name[MONO_NAME_LEN];
+        char room[MONO_ROOM_LEN];
         uint64_t resume;
-        if (proto_read_hello(&m, &version, name, &resume) != MONO_OK ||
+        if (proto_read_hello(&m, &version, name, &resume,
+                             room, sizeof room) != MONO_OK ||
             version != PROTO_VERSION) {
             send_error(s->server, conn, PERR_BAD_VERSION, "protocol version mismatch");
             return;
@@ -711,8 +717,9 @@ static void host_on_message(void *ctx, uint32_t conn, const uint8_t *data, size_
             return;
         }
         a.player = h->seat;       // never trust a client-stamped seat
-        if (a.type == ACT_JOIN || a.type == ACT_ADD_BOT ||
-            a.type == ACT_START || a.type == ACT_REJOIN) {
+        int host_action = s->dedicated && h->seat == 0;
+        if (a.type == ACT_JOIN || a.type == ACT_REJOIN ||
+            ((a.type == ACT_ADD_BOT || a.type == ACT_START) && !host_action)) {
             send_error(s->server, conn, PERR_ILLEGAL, "action not allowed");
             proto_action_free(&a);
             return;
@@ -805,6 +812,22 @@ static void host_on_close(void *ctx, uint32_t conn)
     }
     hconn_remove(s, conn);
 }
+
+void session_host_conn_open(Session *s, uint32_t conn)
+{
+    if (s && s->mode == SES_HOSTING) host_on_open(s, conn);
+}
+
+void session_host_conn_close(Session *s, uint32_t conn)
+{
+    if (s && s->mode == SES_HOSTING) host_on_close(s, conn);
+}
+
+void session_host_conn_message(Session *s, uint32_t conn,
+                               const uint8_t *data, size_t len)
+{
+    if (s && s->mode == SES_HOSTING) host_on_message(s, conn, data, len);
+}
 #endif  // !PLATFORM_WEB
 
 // --- client message handling --------------------------------------------------
@@ -825,6 +848,7 @@ static void client_on_message(void *ctx, const uint8_t *data, size_t len)
         uint64_t tok = 0;
         for (int i = 0; i < 8; i++) tok |= (uint64_t)m.body[2 + i] << (8 * i);
         s->reconnect_token = tok;
+        s->is_host = m.body[10] ? 1 : 0;
         notify_conn(s, SS_JOINING, "welcomed");
         return;
     }
@@ -1004,44 +1028,12 @@ Session *session_create_offline(Board *board, const GameRules *rules,
     return s;
 }
 
-Session *session_create_host(Board *board, const GameRules *rules,
-                             const char *bind_addr, uint16_t port,
-                             SessionHooks *hooks, MonoStatus *err)
+#if !defined(PLATFORM_WEB)
+static void host_serialize_board(Session *s)
 {
-#if defined(PLATFORM_WEB)
-    (void)board; (void)rules; (void)bind_addr; (void)port; (void)hooks;
-    if (err) *err = MONO_ENOTSUP;
-    return NULL;
-#else
-    if (err) *err = MONO_OK;
-    if (!board || !rules) {
-        if (err) *err = MONO_EINVAL;
-        return NULL;
-    }
-    Session *s = session_new(SES_HOSTING, hooks, err);
-    if (!s) return NULL;
-    s->board = board;
-    s->owns_board = 0;
-    MonoStatus st;
-    s->game = game_new(board, rules, (uint32_t)(uintptr_t)board, &st);
-    if (!s->game) { free(s); if (err) *err = st; return NULL; }
-    s->seat = 0;
-    s->state = SS_ACTIVE;
-    s->max_players = 8;
-
-    ServerCallbacks cbs = {
-        .on_open = host_on_open,
-        .on_close = host_on_close,
-        .on_message = host_on_message,
-        .ctx = s,
-    };
-    s->server = net_server_create(bind_addr, port, &cbs, err);
-    if (!s->server) { game_free(s->game); free(s); return NULL; }
-
-    // serialize the board once for future joins
     s->board_text = malloc(1 << 16);
     if (s->board_text)
-        s->board_text_len = board_write(board, s->board_text, 1 << 16);
+        s->board_text_len = board_write(s->board, s->board_text, 1 << 16);
     if (s->board_text_len > 0) {
         uint8_t *bbuf = malloc((size_t)s->board_text_len + 8);
         if (bbuf) {
@@ -1055,6 +1047,75 @@ Session *session_create_host(Board *board, const GameRules *rules,
             }
         }
     }
+}
+
+static Session *host_session_init(Board *board, const GameRules *rules,
+                                  SessionHooks *hooks, uint32_t seed_base,
+                                  MonoStatus *err)
+{
+    if (err) *err = MONO_OK;
+    if (!board || !rules) {
+        if (err) *err = MONO_EINVAL;
+        return NULL;
+    }
+    Session *s = session_new(SES_HOSTING, hooks, err);
+    if (!s) return NULL;
+    s->board = board;
+    s->owns_board = 0;
+    MonoStatus st;
+    uint32_t seed = seed_base ^ (uint32_t)(uintptr_t)s;
+    s->game = game_new(board, rules, seed, &st);
+    if (!s->game) { free(s); if (err) *err = st; return NULL; }
+    s->seat = 0;
+    s->state = SS_ACTIVE;
+    s->max_players = 8;
+    host_serialize_board(s);
+    return s;
+}
+#endif
+
+Session *session_create_host(Board *board, const GameRules *rules,
+                             const char *bind_addr, uint16_t port,
+                             SessionHooks *hooks, MonoStatus *err)
+{
+#if defined(PLATFORM_WEB)
+    (void)board; (void)rules; (void)bind_addr; (void)port; (void)hooks;
+    if (err) *err = MONO_ENOTSUP;
+    return NULL;
+#else
+    Session *s = host_session_init(board, rules, hooks, (uint32_t)(uintptr_t)board, err);
+    if (!s) return NULL;
+    ServerCallbacks cbs = {
+        .on_open = host_on_open,
+        .on_close = host_on_close,
+        .on_message = host_on_message,
+        .ctx = s,
+    };
+    s->server = net_server_create(bind_addr, port, &cbs, err);
+    if (!s->server) { session_destroy(s); return NULL; }
+    s->server_owned = 1;
+    return s;
+#endif
+}
+
+Session *session_create_host_shared(Board *board, const GameRules *rules,
+                                    NetServer *server, SessionHooks *hooks,
+                                    MonoStatus *err)
+{
+#if defined(PLATFORM_WEB)
+    (void)board; (void)rules; (void)server; (void)hooks;
+    if (err) *err = MONO_ENOTSUP;
+    return NULL;
+#else
+    if (!server) {
+        if (err) *err = MONO_EINVAL;
+        return NULL;
+    }
+    Session *s = host_session_init(board, rules, hooks, (uint32_t)time(NULL), err);
+    if (!s) return NULL;
+    s->server = server;
+    s->server_owned = 0;
+    s->dedicated = 1;
     return s;
 #endif
 }
@@ -1065,12 +1126,17 @@ Session *session_create_client(const char *host_port, SessionHooks *hooks,
     Session *s = session_new(SES_CLIENT, hooks, err);
     if (!s) return NULL;
 
+    char clean[320];
+    char room[MONO_ROOM_LEN];
+    mono_split_room_target(host_port, clean, sizeof clean, room, sizeof room);
+    if (room[0]) mono_str_copy(s->client_room, sizeof s->client_room, room);
+
     ClientCallbacks cbs = {
         .on_message = client_on_message,
         .on_disconnect = client_on_disconnect,
         .ctx = s,
     };
-    s->client = net_client_connect(host_port, &cbs, err);
+    s->client = net_client_connect(clean, &cbs, err);
     if (!s->client) { free(s); return NULL; }
     return s;
 }
@@ -1080,7 +1146,7 @@ void session_destroy(Session *s)
     if (!s) return;
     if (s->client) net_client_destroy(s->client);
 #if !defined(PLATFORM_WEB)
-    if (s->server) net_server_destroy(s->server);
+    if (s->server && s->server_owned) net_server_destroy(s->server);
 #endif
     if (s->game) game_free(s->game);
     if (s->pending_board && s->pending_board != s->board)
@@ -1281,7 +1347,7 @@ MonoStatus session_tick(Session *s, int timeout_ms)
 
 #if !defined(PLATFORM_WEB)
     if (s->mode == SES_HOSTING) {
-        net_server_poll(s->server, timeout_ms);
+        if (s->server_owned) net_server_poll(s->server, timeout_ms);
         update_host_timers(s);
         return MONO_OK;
     }
@@ -1295,9 +1361,9 @@ MonoStatus session_tick(Session *s, int timeout_ms)
         MonoStatus st = net_client_poll(s->client);
         if (s->state == SS_CONNECTING && net_client_state(s->client) == NC_CONNECTED) {
             // greet the host; the join action rides on the HELLO name
-            uint8_t buf[64];
+            uint8_t buf[96];
             size_t n = proto_build_hello(buf, sizeof buf, s->client_name,
-                                         s->reconnect_token);
+                                         s->reconnect_token, s->client_room);
             if (n && net_client_send(s->client, buf, n) == MONO_OK)
                 s->state = SS_HANDSHAKE;
         } else if (s->state == SS_ACTIVE && net_client_state(s->client) == NC_CONNECTED) {
@@ -1342,6 +1408,13 @@ MonoStatus session_client_set_resume_token(Session *s, uint64_t token)
     return MONO_OK;
 }
 
+MonoStatus session_client_set_room(Session *s, const char *room)
+{
+    if (!s || s->mode != SES_CLIENT) return MONO_EINVAL;
+    mono_normalize_room(room ? room : "", s->client_room, sizeof s->client_room);
+    return MONO_OK;
+}
+
 // --- queries --------------------------------------------------------------------
 
 const GameState *session_game(const Session *s) { return s ? s->game : NULL; }
@@ -1351,6 +1424,14 @@ SessionState     session_state(const Session *s) { return s ? s->state : SS_ERRO
 uint16_t         session_seat(const Session *s) { return s ? s->seat : SEAT_NONE; }
 uint64_t         session_reconnect_token(const Session *s) { return s ? s->reconnect_token : 0; }
 int              session_ping_ms(const Session *s) { return s ? s->ping_ms : -1; }
+int              session_is_host(const Session *s)
+{
+    return s && (s->mode == SES_HOSTING || s->is_host);
+}
+const char      *session_room(const Session *s)
+{
+    return s ? s->client_room : "";
+}
 uint16_t         session_host_port(const Session *s)
 {
 #if !defined(PLATFORM_WEB)
@@ -1377,8 +1458,32 @@ int session_host_lan_ip(char *out, size_t cap)
             socklen_t len = sizeof local;
             if (getsockname(fd, (struct sockaddr *)&local, &len) == 0) {
                 char buf[INET_ADDRSTRLEN];
-                if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof buf))
+                if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof buf)) {
                     mono_str_copy(out, cap, buf);
+                    close(fd);
+                    return 1;
+                }
+            }
+        }
+        close(fd);
+    }
+    fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd >= 0) {
+        struct sockaddr_in6 dst = { 0 };
+        dst.sin6_family = AF_INET6;
+        dst.sin6_port = htons(53);
+        inet_pton(AF_INET6, "2001:4860:4860::8888", &dst.sin6_addr);
+        if (connect(fd, (struct sockaddr *)&dst, sizeof dst) == 0) {
+            struct sockaddr_in6 local = { 0 };
+            socklen_t len = sizeof local;
+            if (getsockname(fd, (struct sockaddr *)&local, &len) == 0 &&
+                local.sin6_family == AF_INET6) {
+                char buf[INET6_ADDRSTRLEN];
+                if (inet_ntop(AF_INET6, &local.sin6_addr, buf, sizeof buf)) {
+                    char fmt[INET6_ADDRSTRLEN + 4];
+                    snprintf(fmt, sizeof fmt, "[%s]", buf);
+                    mono_str_copy(out, cap, fmt);
+                }
             }
         }
         close(fd);

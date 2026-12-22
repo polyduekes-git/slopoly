@@ -13,32 +13,45 @@
 static int parse_host_port(const char *host_port, char *host, size_t hcap,
                            uint16_t *port)
 {
-    const char *colon = strrchr(host_port, ':');
-    if (host_port[0] == '[') {
+    const char *s = host_port;
+    if (strncmp(s, "ws://", 5) == 0) s += 5;
+    else if (strncmp(s, "wss://", 6) == 0) s += 6;
+    else if (strncmp(s, "http://", 7) == 0) s += 7;
+    else if (strncmp(s, "https://", 8) == 0) s += 8;
+
+    char hp[256];
+    size_t j = 0;
+    for (const char *p = s; *p && *p != '/' && *p != '?' && *p != '#' &&
+         j + 1 < sizeof hp; p++)
+        hp[j++] = *p;
+    hp[j] = '\0';
+
+    const char *colon = strrchr(hp, ':');
+    if (hp[0] == '[') {
         // [v6]:port
-        const char *close = strchr(host_port, ']');
+        const char *close = strchr(hp, ']');
         if (!close) return -1;
-        size_t hlen = (size_t)(close - host_port - 1);
+        size_t hlen = (size_t)(close - hp - 1);
         if (hlen + 1 > hcap) return -1;
-        memcpy(host, host_port + 1, hlen);
+        memcpy(host, hp + 1, hlen);
         host[hlen] = 0;
         if (close[1] == ':') *port = (uint16_t)strtol(close + 2, NULL, 10);
         else if (close[1] == 0) *port = 7777;
         else return -1;
         return 0;
     }
-    if (colon && colon == strchr(host_port, ':')) {
+    if (colon && colon == strchr(hp, ':')) {
         // exactly one colon => host:port (a v6 literal has several)
-        size_t hlen = (size_t)(colon - host_port);
+        size_t hlen = (size_t)(colon - hp);
         if (hlen + 1 > hcap) return -1;
-        memcpy(host, host_port, hlen);
+        memcpy(host, hp, hlen);
         host[hlen] = 0;
         *port = (uint16_t)strtol(colon + 1, NULL, 10);
         return 0;
     }
     // bare host or v6 literal: default port
-    if (strlen(host_port) + 1 > hcap) return -1;
-    strcpy(host, host_port);
+    if (strlen(hp) + 1 > hcap) return -1;
+    strcpy(host, hp);
     *port = 7777;
     return 0;
 }
@@ -121,11 +134,16 @@ NetClient *net_client_connect(const char *host_port, const ClientCallbacks *cbs,
             return NULL;
         }
         int is_https = emscripten_run_script_int("location.protocol === 'https:' ? 1 : 0");
+        char host_part[300];
+        if (strchr(host, ':'))
+            snprintf(host_part, sizeof host_part, "[%s]", host);
+        else
+            mono_str_copy(host_part, sizeof host_part, host);
         if (is_https && strchr(host_port, ':') == NULL) {
-            snprintf(url, sizeof url, "wss://%s/ws", host);
+            snprintf(url, sizeof url, "wss://%s/ws", host_part);
         } else {
             snprintf(url, sizeof url, "%s://%s:%u",
-                     is_https ? "wss" : "ws", host, (unsigned)port);
+                     is_https ? "wss" : "ws", host_part, (unsigned)port);
         }
     }
 

@@ -47,6 +47,16 @@ Session *session_create_offline(Board *board, const GameRules *rules,
 Session *session_create_host(Board *board, const GameRules *rules,
                              const char *bind_addr, uint16_t port,
                              SessionHooks *hooks, MonoStatus *err);
+// Dedicated-server variant: attaches the host session to an existing
+// NetServer owned by the caller. The server's callbacks are routed to this
+// session through session_host_conn_*().
+Session *session_create_host_shared(Board *board, const GameRules *rules,
+                                    NetServer *server, SessionHooks *hooks,
+                                    MonoStatus *err);
+void     session_host_conn_open(Session *s, uint32_t conn);
+void     session_host_conn_close(Session *s, uint32_t conn);
+void     session_host_conn_message(Session *s, uint32_t conn,
+                                   const uint8_t *data, size_t len);
 Session *session_create_client(const char *host_port, SessionHooks *hooks,
                                MonoStatus *err);
 void     session_destroy(Session *s);
@@ -70,6 +80,8 @@ SessionState     session_state(const Session *s);
 uint16_t         session_seat(const Session *s);     // our seat, SEAT_NONE pre-join
 uint64_t         session_reconnect_token(const Session *s);
 int              session_ping_ms(const Session *s);  // -1 if unavailable
+int              session_is_host(const Session *s);  // local host or dedicated room host
+const char      *session_room(const Session *s);     // client room code ("" if none)
 uint16_t         session_host_port(const Session *s); // 0 if not hosting
 int              session_host_lan_ip(char *out, size_t cap);
 
@@ -89,6 +101,7 @@ MonoStatus session_resync_client(Session *s, uint32_t conn);
 // Call before the first tick.
 MonoStatus session_client_set_name(Session *s, const char *name);
 MonoStatus session_client_set_resume_token(Session *s, uint64_t token);
+MonoStatus session_client_set_room(Session *s, const char *room);
 
 // Host mode: maximum seats including the host (minimum 2, default 8).
 // Non-positive values restore the default.

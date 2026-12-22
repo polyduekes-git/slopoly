@@ -15,6 +15,7 @@
 #if defined(PLATFORM_WEB)
 #include <emscripten/emscripten.h>
 #else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -25,6 +26,7 @@
 #include "client/session.h"
 #include "render/renderer.h"
 #include "game/rules.h"
+#include "server/proto.h"
 
 typedef enum {
     SCR_MAIN = 0,
@@ -49,6 +51,13 @@ typedef struct {
     int                bot_seq;
     char               last_target[256];
     uint64_t           last_token;
+
+    // dedicated-server room browser connection (main menu only)
+    NetClient         *browser;
+    int                browser_sent_list;
+    int                browser_create_pending;
+    int                browser_lost;
+    char               browser_created_code[MONO_ROOM_LEN];
 
     // custom board files discovered at startup; index 0 is the built-in
     char               board_files[MENU_MAX_BOARDS][256];
@@ -249,6 +258,255 @@ static void close_session(AppState *app)
     app->conn_lost = 0;
 }
 
+static void start_join_raw(AppState *app, const char *raw_in);
+
+// --- dedicated-server room browser client -----------------------------------
+
+static void close_browser(AppState *app)
+{
+    if (!app) return;
+    NetClient *c = app->browser;
+    app->browser = NULL;
+    app->browser_sent_list = 0;
+    app->browser_create_pending = 0;
+    app->browser_lost = 0;
+    app->browser_created_code[0] = '\0';
+    if (app->menu.browser_connected) app->menu.browser_connected = 0;
+    if (c) net_client_destroy(c);
+}
+
+static void browser_on_message(void *ctx, const uint8_t *data, size_t len)
+{
+    AppState *app = ctx;
+    if (!app) return;
+    ProtoMsg m;
+    if (!proto_parse(data, len, &m)) return;
+    switch (m.type) {
+    case MSG_ROOM_LIST: {
+        RoomListEntry entries[PROTO_ROOM_LIST_MAX];
+        int n = proto_read_room_list(&m, entries, PROTO_ROOM_LIST_MAX);
+        if (n < 0) {
+            snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                     "invalid room list from server");
+            return;
+        }
+        app->menu.browser_count = n;
+        memcpy(app->menu.browser_rooms, entries, (size_t)n * sizeof entries[0]);
+        app->menu.browser_scroll = 0;
+        if (n == 0) app->menu.browser_sel = -1;
+        else if (app->menu.browser_sel < 0 || app->menu.browser_sel >= n)
+            app->menu.browser_sel = 0;
+        snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                 "%d public room%s", n, n == 1 ? "" : "s");
+        return;
+    }
+    case MSG_ROOM_CREATED: {
+        char code[MONO_ROOM_LEN];
+        if (proto_read_room_created(&m, code, sizeof code) == MONO_OK)
+            mono_str_copy(app->browser_created_code,
+                          sizeof app->browser_created_code, code);
+        return;
+    }
+    case MSG_ERROR: {
+        uint8_t code = 0;
+        char text[200] = "server error";
+        proto_read_error(&m, &code, text, sizeof text);
+        snprintf(app->menu.status_msg, sizeof app->menu.status_msg, "%s", text);
+        app->browser_create_pending = 0;
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+static void browser_on_disconnect(void *ctx)
+{
+    AppState *app = ctx;
+    if (app) app->browser_lost = 1;
+}
+
+static void browser_connect(AppState *app)
+{
+    close_browser(app);
+    const char *addr = app->menu.browser_addr[0] ? app->menu.browser_addr
+                                                 : "127.0.0.1:7777";
+    ClientCallbacks cbs = {
+        .on_message = browser_on_message,
+        .on_disconnect = browser_on_disconnect,
+        .ctx = app,
+    };
+    MonoStatus err;
+    app->browser = net_client_connect(addr, &cbs, &err);
+    if (!app->browser) {
+        snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                 "connect failed: %s", mono_status_str(err));
+        app->menu.browser_connected = 0;
+        return;
+    }
+    app->menu.browser_connected = 0;
+    app->browser_sent_list = 0;
+    app->browser_create_pending = 0;
+    snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+             "Connecting to %s...", addr);
+}
+
+static void browser_refresh(AppState *app)
+{
+    if (!app->browser || net_client_state(app->browser) != NC_CONNECTED) {
+        browser_connect(app);
+        return;
+    }
+    uint8_t req[4];
+    size_t n = proto_build_room_list_req(req, sizeof req);
+    if (n && net_client_send(app->browser, req, n) == MONO_OK) {
+        app->menu.browser_connected = 1;
+        snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                 "Refreshing public rooms...");
+    }
+}
+
+static void build_room_join_target(const char *addr_in, const char *code,
+                                   char *out, size_t cap)
+{
+    char addr[160];
+    mono_str_copy(addr, sizeof addr,
+                  addr_in && addr_in[0] ? addr_in : "127.0.0.1:7777");
+    const char *p = addr;
+    char scheme_buf[180];
+    if (strncmp(p, "http://", 7) == 0) {
+        snprintf(scheme_buf, sizeof scheme_buf, "ws://%s", p + 7);
+        p = scheme_buf;
+    } else if (strncmp(p, "https://", 8) == 0) {
+        snprintf(scheme_buf, sizeof scheme_buf, "wss://%s", p + 8);
+        p = scheme_buf;
+    }
+    if (strncmp(p, "ws://", 5) == 0 || strncmp(p, "wss://", 6) == 0) {
+        if (strchr(p, '?'))
+            snprintf(out, cap, "%s&room=%s", p, code);
+        else
+            snprintf(out, cap, "%s?room=%s", p, code);
+    } else {
+        size_t l = strlen(p);
+        while (l > 0 && p[l - 1] == '/') l--;
+        snprintf(out, cap, "%.*s/%s", (int)l, p, code);
+    }
+}
+
+static void browser_join_room(AppState *app, const char *code)
+{
+    char target[300];
+    build_room_join_target(app->menu.browser_addr, code, target, sizeof target);
+    start_join_raw(app, target);
+}
+
+static void browser_create_room(AppState *app)
+{
+    if (app->browser_create_pending) return;
+    if (!app->browser || net_client_state(app->browser) != NC_CONNECTED) {
+        snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                 "connect to a server first");
+        return;
+    }
+    RoomSettings rs;
+    memset(&rs, 0, sizeof rs);
+    mono_str_copy(rs.name, sizeof rs.name,
+                  app->menu.room_name[0] ? app->menu.room_name : "Room");
+    int cap = app->menu.max_players;
+    if (cap < 2) cap = 2;
+    if (cap > 4096) cap = 4096;
+    rs.max_players = (uint16_t)cap;
+    rs.is_private = app->menu.room_private ? 1 : 0;
+    rs.start_cash = app->menu.start_cash;
+    rs.allow_mortgage = app->menu.allow_mortgage ? 1 : 0;
+    rs.rent_in_jail = app->menu.rent_in_jail ? 1 : 0;
+    rs.auction_on_decline = app->menu.auction_on ? 1 : 0;
+    rs.vacation_pot = app->menu.vacation_pot ? 1 : 0;
+
+    char *board_text = NULL;
+    size_t board_len = 0;
+    if (app->menu.board_sel > 0 &&
+        app->menu.board_sel - 1 < app->board_file_count) {
+        board_text = LoadFileText(app->board_files[app->menu.board_sel - 1]);
+        if (!board_text) {
+            snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                     "cannot read selected board file");
+            return;
+        }
+        board_len = strlen(board_text);
+        if (board_len > PROTO_MAX_ROOM_BOARD) {
+            UnloadFileText(board_text);
+            snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                     "board file is too large for room creation");
+            return;
+        }
+    }
+    size_t cap_msg = board_len + 256;
+    uint8_t *msg = malloc(cap_msg);
+    if (!msg) {
+        if (board_text) UnloadFileText(board_text);
+        snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                 "out of memory");
+        return;
+    }
+    size_t n = proto_build_room_create(msg, cap_msg, &rs, board_text, board_len);
+    if (board_text) UnloadFileText(board_text);
+    if (!n) {
+        free(msg);
+        snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                 "failed to encode room settings");
+        return;
+    }
+    MonoStatus st = net_client_send(app->browser, msg, n);
+    free(msg);
+    if (st != MONO_OK) {
+        snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                 "failed to send room request");
+        return;
+    }
+    app->browser_create_pending = 1;
+    snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+             "Creating room...");
+}
+
+static void browser_poll(AppState *app)
+{
+    if (app->menu.mode != 3) {
+        if (app->browser) close_browser(app);
+        return;
+    }
+    if (!app->browser) return;
+    net_client_poll(app->browser);
+    if (app->browser_lost) {
+        close_browser(app);
+        snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                 "Disconnected from server");
+        return;
+    }
+    if (!app->browser) return;
+    NetClientState st = net_client_state(app->browser);
+    if (st == NC_CONNECTED && !app->browser_sent_list) {
+        app->browser_sent_list = 1;
+        app->menu.browser_connected = 1;
+        uint8_t req[4];
+        size_t n = proto_build_room_list_req(req, sizeof req);
+        if (n && net_client_send(app->browser, req, n) == MONO_OK)
+            snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                     "Loading public rooms...");
+    } else if (st == NC_CLOSED || st == NC_FAILED) {
+        close_browser(app);
+        snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                 "Disconnected from server");
+        return;
+    }
+    if (app->browser_created_code[0]) {
+        char code[MONO_ROOM_LEN];
+        mono_str_copy(code, sizeof code, app->browser_created_code);
+        app->browser_created_code[0] = '\0';
+        browser_join_room(app, code);
+    }
+}
+
 static GameRules rules_from_menu(const RendererMenuState *m)
 {
     GameRules r = game_rules_default();
@@ -295,6 +553,7 @@ static void use_board(AppState *app, Board *b)
 
 static void start_offline(AppState *app)
 {
+    close_browser(app);
     close_session(app);
     GameRules rules = rules_from_menu(&app->menu);
 
@@ -335,6 +594,7 @@ static void start_offline(AppState *app)
 
 static void start_host(AppState *app)
 {
+    close_browser(app);
     close_session(app);
     GameRules rules = rules_from_menu(&app->menu);
 
@@ -351,7 +611,7 @@ static void start_host(AppState *app)
         .ctx = app,
     };
     MonoStatus serr;
-    app->s = session_create_host(app->board, &rules, "0.0.0.0", (uint16_t)p,
+    app->s = session_create_host(app->board, &rules, NULL, (uint16_t)p,
                                  &hooks, &serr);
     if (!app->s) {
         snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
@@ -375,23 +635,28 @@ static void start_host(AppState *app)
     renderer_set_bg_pattern(app->r, 4); // crossfade to Plasma in lobby
 }
 
-static void start_join(AppState *app)
+static void start_join_raw(AppState *app, const char *raw_in)
 {
     close_session(app);
     uint64_t prev_tok = app->last_token;
     char prev_target[256];
     mono_str_copy(prev_target, sizeof prev_target, app->last_target);
     char target[256];
-    const char *raw = app->menu.join_str[0] ? app->menu.join_str : "127.0.0.1:7777";
-    if (strncmp(raw, "ws://", 5) == 0 || strncmp(raw, "wss://", 6) == 0) {
-        mono_str_copy(target, sizeof target, raw);
-    } else if (strncmp(raw, "https://", 8) == 0) {
+    if (!raw_in || !raw_in[0]) raw_in = "127.0.0.1:7777";
+    char raw[256], room[MONO_ROOM_LEN];
+    mono_split_room_target(raw_in, raw, sizeof raw, room, sizeof room);
+    const char *rawp = raw;
+    if (strncmp(rawp, "ws://", 5) == 0 || strncmp(rawp, "wss://", 6) == 0) {
+        mono_str_copy(target, sizeof target, rawp);
+    } else if (strncmp(rawp, "https://", 8) == 0) {
         char tmp[220];
-        mono_str_copy(tmp, sizeof tmp, raw + 8);
+        mono_str_copy(tmp, sizeof tmp, rawp + 8);
         char *sl = strchr(tmp, '/');
         if (sl) *sl = '\0';
+        sl = strchr(tmp, '?');
+        if (sl) *sl = '\0';
         snprintf(target, sizeof target, "wss://%s/ws", tmp);
-    } else if (!mono_resolve_join_target(raw, target, sizeof target)) {
+    } else if (!mono_resolve_join_target(rawp, target, sizeof target)) {
         mono_str_copy(app->menu.status_msg, sizeof app->menu.status_msg,
                       "invalid room code or address");
         return;
@@ -410,15 +675,25 @@ static void start_join(AppState *app)
         return;
     }
     session_client_set_name(app->s, app->menu.name[0] ? app->menu.name : "Guest");
-    uint64_t tok = (prev_tok != 0 && strcmp(prev_target, target) == 0)
-                 ? prev_tok : token_store_load(target);
+    if (room[0]) session_client_set_room(app->s, room);
+    char tok_key[320];
+    if (room[0]) snprintf(tok_key, sizeof tok_key, "%s#%s", target, room);
+    else mono_str_copy(tok_key, sizeof tok_key, target);
+    uint64_t tok = (prev_tok != 0 && strcmp(prev_target, tok_key) == 0)
+                 ? prev_tok : token_store_load(tok_key);
     if (tok != 0)
         session_client_set_resume_token(app->s, tok);
     app->last_token = tok;
-    mono_str_copy(app->last_target, sizeof app->last_target, target);
+    mono_str_copy(app->last_target, sizeof app->last_target, tok_key);
     app->menu.connecting = 1;
     snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
              "Connecting to %s...", target);
+}
+
+static void start_join(AppState *app)
+{
+    start_join_raw(app, app->menu.join_str[0] ? app->menu.join_str
+                                              : "127.0.0.1:7777");
 }
 
 static uint16_t resolve_actor(const GameState *g)
@@ -491,12 +766,14 @@ static void scan_boards(AppState *app)
 static void step_main_screen(AppState *app)
 {
     if (IsKeyPressed(KEY_G)) renderer_cycle_bg_pattern(app->r);
+    if (app->menu.mode != 3 && app->browser) close_browser(app);
 
     if (app->s && app->menu.connecting) {
         session_tick(app->s, 0);
         SessionState st = session_state(app->s);
         if (st == SS_ACTIVE && session_game(app->s)) {
             app->menu.connecting = 0;
+            close_browser(app);
             if (session_board(app->s))
                 renderer_apply_board_look(app->r, session_board(app->s));
             const GameState *g = session_game(app->s);
@@ -509,11 +786,34 @@ static void step_main_screen(AppState *app)
         }
     }
 
+    browser_poll(app);
     renderer_begin(app->r);
-    if (renderer_draw_main_screen(app->r, &app->menu)) {
+    int act = renderer_draw_main_screen(app->r, &app->menu);
+    if (act == MENU_ACT_LAUNCH) {
         if (app->menu.mode == 0) start_offline(app);
         else if (app->menu.mode == 1) start_host(app);
         else start_join(app);
+    } else if (act == MENU_ACT_BROWSER_CONNECT) {
+        browser_connect(app);
+    } else if (act == MENU_ACT_BROWSER_DISCONNECT) {
+        close_browser(app);
+        snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                 "Disconnected from server");
+    } else if (act == MENU_ACT_BROWSER_REFRESH) {
+        browser_refresh(app);
+    } else if (act == MENU_ACT_BROWSER_JOIN) {
+        if (app->menu.browser_sel >= 0 &&
+            app->menu.browser_sel < app->menu.browser_count) {
+            const RoomListEntry *e =
+                &app->menu.browser_rooms[app->menu.browser_sel];
+            if (e->phase == PH_LOBBY)
+                browser_join_room(app, e->code);
+            else
+                snprintf(app->menu.status_msg, sizeof app->menu.status_msg,
+                         "room has already started");
+        }
+    } else if (act == MENU_ACT_BROWSER_SUBMIT_CREATE) {
+        browser_create_room(app);
     }
     renderer_end(app->r);
 }
@@ -538,10 +838,12 @@ static void step_lobby_screen(AppState *app)
         return;
     }
 
-    int is_host = (session_mode(s) == SES_HOSTING);
+    int is_host = session_is_host(s);
+    const char *room = session_room(s);
+    const char *lobby_room = app->room_code[0] ? app->room_code : room;
     renderer_begin(app->r);
     int act = renderer_draw_lobby(app->r, g, is_host, app->lan_ip,
-                                  session_host_port(s), app->room_code,
+                                  session_host_port(s), lobby_room,
                                   session_ping_ms(s));
     renderer_end(app->r);
 
@@ -903,6 +1205,520 @@ static void step_game_screen(AppState *app)
     }
 }
 
+#if !defined(PLATFORM_WEB)
+// --- headless multi-room dedicated server -----------------------------------
+
+typedef struct DedicatedRoom DedicatedRoom;
+
+typedef struct {
+    uint32_t        conn;
+    DedicatedRoom  *room;   // NULL until the first HELLO picks a room
+} DedRoute;
+
+typedef struct {
+    NetServer     *server;
+    Board         *board;   // shared read-only board for every room
+    GameRules      rules;
+    DedicatedRoom *rooms;
+    DedRoute      *routes;
+    int            n_routes, cap_routes;
+    uint32_t       rng;
+    uint64_t       idle_ms;
+} DedicatedServer;
+
+struct DedicatedRoom {
+    char           code[MONO_ROOM_LEN];
+    RoomSettings   settings;
+    int            is_public;
+    Board         *board;
+    int            owns_board;
+    Session       *sess;
+    int            conns;
+    uint64_t       last_active_ms;
+    int            bot_pending;
+    uint16_t       bot_wait_seat;
+    uint32_t       bot_wait_seq;
+    uint64_t       bot_wait_until_ms;
+    Action         bot_pending_act;
+    DedicatedRoom *next;
+};
+
+#define DED_ROOM_IDLE_MS 300000u
+#define DED_MAX_ROOMS    1024
+#define DED_CODE_LEN     12
+
+static uint64_t ded_now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static uint32_t ded_rand(DedicatedServer *d)
+{
+    uint32_t x = d->rng ? d->rng : 0x9E3779B9u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    d->rng = x;
+    return x;
+}
+
+static int ded_route_find(const DedicatedServer *d, uint32_t conn)
+{
+    for (int i = 0; i < d->n_routes; i++)
+        if (d->routes[i].conn == conn) return i;
+    return -1;
+}
+
+static int ded_route_add(DedicatedServer *d, uint32_t conn)
+{
+    if (d->n_routes == d->cap_routes) {
+        int cap = d->cap_routes ? d->cap_routes * 2 : 32;
+        DedRoute *p = realloc(d->routes, (size_t)cap * sizeof *p);
+        if (!p) return 0;
+        d->routes = p;
+        d->cap_routes = cap;
+    }
+    d->routes[d->n_routes].conn = conn;
+    d->routes[d->n_routes].room = NULL;
+    d->n_routes++;
+    return 1;
+}
+
+static void ded_route_remove(DedicatedServer *d, int idx)
+{
+    if (idx < 0 || idx >= d->n_routes) return;
+    d->routes[idx] = d->routes[d->n_routes - 1];
+    d->n_routes--;
+}
+
+static DedicatedRoom *ded_room_find(DedicatedServer *d, const char *code)
+{
+    for (DedicatedRoom *r = d->rooms; r; r = r->next)
+        if (strcmp(r->code, code) == 0) return r;
+    return NULL;
+}
+
+static void ded_sanitize_name(const char *in, char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    size_t o = 0;
+    if (in) {
+        while (*in == ' ' || *in == '\t') in++;
+        for (; *in && o + 1 < cap; in++) {
+            unsigned char c = (unsigned char)*in;
+            if (c < 32 || c > 126) continue;
+            out[o++] = (char)c;
+        }
+        while (o > 0 && (out[o - 1] == ' ' || out[o - 1] == '\t')) o--;
+    }
+    out[o] = '\0';
+    if (o == 0) mono_str_copy(out, cap, "Room");
+}
+
+static void ded_default_settings(const DedicatedServer *d, RoomSettings *rs)
+{
+    memset(rs, 0, sizeof *rs);
+    mono_str_copy(rs->name, sizeof rs->name, "Private Room");
+    rs->max_players = 8;
+    rs->is_private = 1;
+    rs->start_cash = d->rules.start_cash;
+    rs->allow_mortgage = d->rules.allow_mortgage;
+    rs->rent_in_jail = d->rules.rent_in_jail;
+    rs->auction_on_decline = d->rules.auction_on_decline;
+    rs->vacation_pot = d->rules.vacation_pot;
+}
+
+static void ded_gen_code(DedicatedServer *d, char out[MONO_ROOM_LEN])
+{
+    static const char alpha[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    out[0] = '\0';
+    for (int tries = 0; tries < 128; tries++) {
+        unsigned char rnd[DED_CODE_LEN];
+        int ok = 0;
+        int fd = open("/dev/urandom", O_RDONLY);
+        if (fd >= 0) {
+            size_t got = 0;
+            while (got < sizeof rnd) {
+                ssize_t n = read(fd, rnd + got, sizeof rnd - got);
+                if (n <= 0) break;
+                got += (size_t)n;
+            }
+            close(fd);
+            ok = (got == sizeof rnd);
+        }
+        if (!ok) {
+            for (size_t i = 0; i < sizeof rnd; i++)
+                rnd[i] = (unsigned char)ded_rand(d);
+        }
+        char code[MONO_ROOM_LEN];
+        for (int i = 0; i < DED_CODE_LEN; i++)
+            code[i] = alpha[rnd[i] & 31u];
+        code[DED_CODE_LEN] = '\0';
+        if (!ded_room_find(d, code)) {
+            mono_str_copy(out, MONO_ROOM_LEN, code);
+            return;
+        }
+    }
+}
+
+static void ded_send_error(DedicatedServer *d, uint32_t conn, uint8_t code,
+                           const char *text)
+{
+    uint8_t buf[256];
+    size_t n = proto_build_error(buf, sizeof buf, code, text);
+    if (n) net_server_send(d->server, conn, buf, n);
+}
+
+static DedicatedRoom *ded_room_create(DedicatedServer *d, const char *code,
+                                      const RoomSettings *rs,
+                                      const char *board_text, size_t board_len,
+                                      MonoStatus *out_err)
+{
+    if (out_err) *out_err = MONO_OK;
+    int room_count = 0;
+    for (DedicatedRoom *r = d->rooms; r; r = r->next) room_count++;
+    if (room_count >= DED_MAX_ROOMS) {
+        if (out_err) *out_err = MONO_ELIMIT;
+        return NULL;
+    }
+
+    Board *board = d->board;
+    int owns_board = 0;
+    if (board_text && board_len > 0) {
+        char *txt = malloc(board_len + 1);
+        if (!txt) {
+            if (out_err) *out_err = MONO_ENOMEM;
+            return NULL;
+        }
+        memcpy(txt, board_text, board_len);
+        txt[board_len] = '\0';
+        char berr[160];
+        Board *b = board_parse(txt, berr, sizeof berr);
+        free(txt);
+        if (!b) {
+            if (out_err) *out_err = MONO_EPARSE;
+            return NULL;
+        }
+        board = b;
+        owns_board = 1;
+    }
+
+    RoomSettings clean = *rs;
+    ded_sanitize_name(rs->name, clean.name, sizeof clean.name);
+    if (clean.max_players < 2) clean.max_players = 2;
+    if (clean.max_players > 4096) clean.max_players = 4096;
+    if (clean.start_cash < 100) clean.start_cash = 100;
+    if (clean.start_cash > 100000) clean.start_cash = 100000;
+    clean.is_private = clean.is_private ? 1 : 0;
+    clean.allow_mortgage = clean.allow_mortgage ? 1 : 0;
+    clean.rent_in_jail = clean.rent_in_jail ? 1 : 0;
+    clean.auction_on_decline = clean.auction_on_decline ? 1 : 0;
+    clean.vacation_pot = clean.vacation_pot ? 1 : 0;
+
+    GameRules rules = d->rules;
+    rules.start_cash = clean.start_cash;
+    rules.allow_mortgage = clean.allow_mortgage;
+    rules.rent_in_jail = clean.rent_in_jail;
+    rules.auction_on_decline = clean.auction_on_decline;
+    rules.vacation_pot = clean.vacation_pot;
+
+    SessionHooks hooks = { 0 };
+    MonoStatus err;
+    Session *sess = session_create_host_shared(board, &rules, d->server,
+                                               &hooks, &err);
+    if (!sess) {
+        if (owns_board) board_free(board);
+        if (out_err) *out_err = err;
+        return NULL;
+    }
+    session_set_max_players(sess, clean.max_players);
+    DedicatedRoom *room = calloc(1, sizeof *room);
+    if (!room) {
+        session_destroy(sess);
+        if (owns_board) board_free(board);
+        if (out_err) *out_err = MONO_ENOMEM;
+        return NULL;
+    }
+    mono_str_copy(room->code, sizeof room->code, code);
+    room->settings = clean;
+    room->is_public = clean.is_private ? 0 : 1;
+    room->board = board;
+    room->owns_board = owns_board;
+    room->sess = sess;
+    room->last_active_ms = ded_now_ms();
+    room->next = d->rooms;
+    d->rooms = room;
+    return room;
+}
+
+static void ded_send_room_list(DedicatedServer *d, uint32_t conn)
+{
+    RoomListEntry entries[PROTO_ROOM_LIST_MAX];
+    int n = 0;
+    for (DedicatedRoom *r = d->rooms;
+         r && n < PROTO_ROOM_LIST_MAX; r = r->next) {
+        if (!r->is_public) continue;
+        if (r->conns <= 0) continue;
+        const GameState *g = session_game(r->sess);
+        if (!g) continue;
+        RoomListEntry *e = &entries[n];
+        memset(e, 0, sizeof *e);
+        mono_str_copy(e->code, sizeof e->code, r->code);
+        mono_str_copy(e->name, sizeof e->name, r->settings.name);
+        char bname[BOARD_NAME_LEN];
+        if (r->board && r->board->name[0])
+            ded_sanitize_name(r->board->name, bname, sizeof bname);
+        else
+            mono_str_copy(bname, sizeof bname, "Classic");
+        mono_str_copy(e->board, sizeof e->board, bname);
+        e->players = g->num_players;
+        e->max_players = r->settings.max_players;
+        e->phase = g->phase;
+        e->allow_mortgage = r->settings.allow_mortgage;
+        e->rent_in_jail = r->settings.rent_in_jail;
+        e->auction_on_decline = r->settings.auction_on_decline;
+        e->vacation_pot = r->settings.vacation_pot;
+        e->start_cash = r->settings.start_cash;
+        n++;
+    }
+    uint8_t buf[16384];
+    size_t len = proto_build_room_list(buf, sizeof buf, entries, n);
+    if (len) net_server_send(d->server, conn, buf, len);
+    else ded_send_error(d, conn, PERR_INTERNAL, "room list too large");
+}
+
+static void ded_handle_room_create(DedicatedServer *d, uint32_t conn,
+                                   const ProtoMsg *m)
+{
+    RoomSettings rs;
+    char *board_text = NULL;
+    size_t board_len = 0;
+    MonoStatus st = proto_read_room_create(m, &rs, &board_text, &board_len);
+    if (st != MONO_OK) {
+        free(board_text);
+        ded_send_error(d, conn, PERR_BAD_MESSAGE, "malformed room settings");
+        return;
+    }
+    char code[MONO_ROOM_LEN];
+    ded_gen_code(d, code);
+    if (!code[0]) {
+        free(board_text);
+        ded_send_error(d, conn, PERR_FULL, "server room limit reached");
+        return;
+    }
+    MonoStatus err = MONO_OK;
+    DedicatedRoom *room = ded_room_create(d, code, &rs, board_text, board_len,
+                                          &err);
+    free(board_text);
+    if (!room) {
+        if (err == MONO_ELIMIT)
+            ded_send_error(d, conn, PERR_FULL, "server room limit reached");
+        else if (err == MONO_EPARSE || err == MONO_EBOARD)
+            ded_send_error(d, conn, PERR_ILLEGAL, "invalid board");
+        else
+            ded_send_error(d, conn, PERR_INTERNAL, "cannot create room");
+        return;
+    }
+    uint8_t out[64];
+    size_t n = proto_build_room_created(out, sizeof out, room->code);
+    if (n) net_server_send(d->server, conn, out, n);
+}
+
+static void ded_on_open(void *ctx, uint32_t conn)
+{
+    DedicatedServer *d = ctx;
+    if (!ded_route_add(d, conn)) net_server_kick(d->server, conn);
+}
+
+static void ded_on_close(void *ctx, uint32_t conn)
+{
+    DedicatedServer *d = ctx;
+    int idx = ded_route_find(d, conn);
+    if (idx < 0) return;
+    DedicatedRoom *room = d->routes[idx].room;
+    if (room) {
+        if (room->conns > 0) room->conns--;
+        room->last_active_ms = ded_now_ms();
+        session_host_conn_close(room->sess, conn);
+    }
+    ded_route_remove(d, idx);
+}
+
+static void ded_on_message(void *ctx, uint32_t conn, const uint8_t *data,
+                           size_t len)
+{
+    DedicatedServer *d = ctx;
+    int idx = ded_route_find(d, conn);
+    if (idx < 0) return;
+    DedicatedRoom *room = d->routes[idx].room;
+    if (!room) {
+        ProtoMsg m;
+        if (!proto_parse(data, len, &m)) {
+            net_server_kick(d->server, conn);
+            return;
+        }
+        if (m.type == MSG_ROOM_LIST) {
+            ded_send_room_list(d, conn);
+            return;
+        }
+        if (m.type == MSG_ROOM_CREATE) {
+            ded_handle_room_create(d, conn, &m);
+            return;
+        }
+        if (m.type != MSG_HELLO) {
+            net_server_kick(d->server, conn);
+            return;
+        }
+        char rbuf[MONO_ROOM_LEN] = "";
+        {
+            uint16_t ver;
+            char name[MONO_NAME_LEN];
+            uint64_t tok;
+            if (proto_read_hello(&m, &ver, name, &tok,
+                                 rbuf, sizeof rbuf) != MONO_OK)
+                rbuf[0] = '\0';
+        }
+        char code[MONO_ROOM_LEN];
+        mono_normalize_room(rbuf, code, sizeof code);
+        if (!code[0]) mono_str_copy(code, sizeof code, "MAIN");
+        room = ded_room_find(d, code);
+        if (!room) {
+            RoomSettings rs;
+            ded_default_settings(d, &rs);
+            MonoStatus err = MONO_OK;
+            room = ded_room_create(d, code, &rs, NULL, 0, &err);
+        }
+        if (!room) { net_server_kick(d->server, conn); return; }
+        d->routes[idx].room = room;
+        room->conns++;
+        room->last_active_ms = ded_now_ms();
+        session_host_conn_open(room->sess, conn);
+    } else {
+        room->last_active_ms = ded_now_ms();
+    }
+    session_host_conn_message(room->sess, conn, data, len);
+}
+
+static void ded_drive_bots(DedicatedServer *d, DedicatedRoom *room, uint64_t now)
+{
+    Session *s = room->sess;
+    const GameState *g = session_game(s);
+    if (!g) return;
+    uint16_t actor = resolve_actor(g);
+    if (actor == SEAT_NONE || actor >= g->num_players ||
+        !g->players[actor].is_bot) {
+        room->bot_pending = 0;
+        return;
+    }
+    if (room->bot_pending &&
+        (actor != room->bot_wait_seat || g->seq != room->bot_wait_seq))
+        room->bot_pending = 0;
+    if (!room->bot_pending) {
+        Action bot;
+        if (bot_choose(g, actor, &bot)) {
+            uint64_t delay = 0;
+            if (bot.type == ACT_ROLL)
+                delay = 500u + (ded_rand(d) % 4u) * 500u;
+            else if (bot.type == ACT_END_TURN)
+                delay = 1000u + ded_rand(d) % 1001u;
+            if (delay == 0) {
+                session_submit(s, &bot);
+            } else {
+                room->bot_pending = 1;
+                room->bot_pending_act = bot;
+                room->bot_wait_seat = actor;
+                room->bot_wait_seq = g->seq;
+                room->bot_wait_until_ms = now + delay;
+            }
+        }
+    } else if (now >= room->bot_wait_until_ms) {
+        room->bot_pending = 0;
+        session_submit(s, &room->bot_pending_act);
+    }
+}
+
+static void ded_cleanup_rooms(DedicatedServer *d, uint64_t now)
+{
+    DedicatedRoom **pp = &d->rooms;
+    while (*pp) {
+        DedicatedRoom *r = *pp;
+        if (r->conns == 0 && now > r->last_active_ms &&
+            now - r->last_active_ms > d->idle_ms) {
+            *pp = r->next;
+            session_destroy(r->sess);
+            if (r->owns_board && r->board) board_free(r->board);
+            free(r);
+        } else {
+            pp = &r->next;
+        }
+    }
+}
+
+static int run_dedicated_server(const char *bind_addr, uint16_t port)
+{
+    DedicatedServer d;
+    memset(&d, 0, sizeof d);
+    d.rules = game_rules_default();
+    d.board = board_classic();
+    if (!d.board) {
+        fprintf(stderr, "dedicated: failed to create classic board\n");
+        return 1;
+    }
+    d.rng = (uint32_t)time(NULL) ^ 0x5A17C0DEu;
+    if (!d.rng) d.rng = 1;
+    d.idle_ms = DED_ROOM_IDLE_MS;
+    const char *idle_env = getenv("SLOPOLY_ROOM_IDLE_MS");
+    if (idle_env && idle_env[0]) {
+        char *end = NULL;
+        long v = strtol(idle_env, &end, 10);
+        if (end && *end == '\0' && v >= 0) d.idle_ms = (uint64_t)v;
+    }
+
+    ServerCallbacks cbs = {
+        .on_open = ded_on_open,
+        .on_close = ded_on_close,
+        .on_message = ded_on_message,
+        .ctx = &d,
+    };
+    MonoStatus err;
+    d.server = net_server_create(bind_addr, port, &cbs, &err);
+    if (!d.server) {
+        fprintf(stderr, "dedicated: listen failed: %s\n", mono_status_str(err));
+        board_free(d.board);
+        return 1;
+    }
+    printf("slopoly dedicated server listening on %s:%u (backend %s)\n",
+           bind_addr ? bind_addr : "::", (unsigned)net_server_port(d.server),
+           net_server_backend(d.server));
+    fflush(stdout);
+
+    for (;;) {
+        int n = net_server_poll(d.server, 50);
+        if (n < 0) break;
+        uint64_t now = ded_now_ms();
+        for (DedicatedRoom *r = d.rooms; r; r = r->next) {
+            session_tick(r->sess, 0);
+            ded_drive_bots(&d, r, now);
+        }
+        ded_cleanup_rooms(&d, now);
+    }
+
+    net_server_destroy(d.server);
+    while (d.rooms) {
+        DedicatedRoom *r = d.rooms;
+        d.rooms = r->next;
+        session_destroy(r->sess);
+        if (r->owns_board && r->board) board_free(r->board);
+        free(r);
+    }
+    free(d.routes);
+    board_free(d.board);
+    return 0;
+}
+#endif
+
 static void main_frame(void *arg)
 {
     AppState *app = arg;
@@ -935,23 +1751,262 @@ static AppState app = {
         .board_count = 1,
         .max_players = 8,
         .max_players_text = "8",
+        .browser_view = 0,
+        .browser_addr = "127.0.0.1:7777",
+        .room_name = "Room",
+        .room_private = 0,
+        .browser_sel = -1,
     },
 };
+
+static int cli_is_help(const char *arg)
+{
+    return strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0;
+}
+
+static int cli_is_topic(const char *arg)
+{
+    return strcmp(arg, "--offline") == 0 || strcmp(arg, "--host") == 0 ||
+           strcmp(arg, "--join") == 0 || strcmp(arg, "--vacation") == 0 ||
+           strcmp(arg, "--server") == 0 || strcmp(arg, "--port") == 0 ||
+           strcmp(arg, "--bind") == 0;
+}
+
+static void cli_print_general_help(void)
+{
+    puts(
+        "Monopoly (slopoly) - C99/raylib multiplayer Monopoly\n"
+        "\n"
+        "Usage:\n"
+        "  mono [OPTIONS]                          Launch the graphical main menu\n"
+        "  mono --offline [--vacation]             Start an offline game with bots\n"
+        "  mono --host [PORT] [--vacation]         Start a graphical host lobby\n"
+        "  mono --join <TARGET>                    Join a host or dedicated room\n"
+        "  mono --server [PORT] [--port N] [--bind ADDR]\n"
+        "                                          Run the headless multi-room server\n"
+        "  mono --help | -h                        Show this help\n"
+        "  mono <FLAG> --help                      Show detailed help for a flag\n"
+        "\n"
+        "Flags and options:\n"
+        "  -h, --help          Show general help, or detailed help for another flag\n"
+        "  --offline           Start a local offline game with bots\n"
+        "  --host [PORT]       Start a graphical host lobby (default port 7777)\n"
+        "  --join <TARGET>     Join via room code, host:port, ws:// URL, or link\n"
+        "  --vacation          Enable the Free Parking vacation pot (offline/host)\n"
+        "  --server [PORT]     Run headless multi-room dedicated server (default 7777)\n"
+        "  --port <PORT>       Port for --server (0 = ephemeral, default 7777)\n"
+        "  --bind <ADDR>       Bind address for --server (IPv4/IPv6, default dual-stack)\n"
+        "\n"
+        "Detailed help:\n"
+        "  mono --server --help    Dedicated server and supported options\n"
+        "  mono --host --help      Host lobby and supported options\n"
+        "  mono --join --help      Join target formats\n"
+        "  mono --offline --help   Offline mode details\n"
+        "  mono --vacation --help  Vacation pot house rule\n"
+        "  mono --port --help      --port details\n"
+        "  mono --bind --help      --bind details\n");
+}
+
+static void cli_print_topic_help(const char *topic)
+{
+    if (strcmp(topic, "--server") == 0) {
+        puts(
+            "--server [PORT]\n"
+            "  Run the headless multi-room dedicated server without opening a window.\n"
+            "  Hosts many simultaneous public/private rooms, supports per-room rules,\n"
+            "  max players, and custom boards, and serves the web client on the same\n"
+            "  port over TCP, WebSocket, and HTTP.\n"
+            "\n"
+            "Arguments:\n"
+            "  [PORT]             Optional listen port (default 7777; 0 = ephemeral).\n"
+            "\n"
+            "Supported options:\n"
+            "  --port <PORT>      Set the listen port (overrides positional PORT).\n"
+            "  --bind <ADDR>      Bind address: IPv4 literal, IPv6 literal, or\n"
+            "                     bracketed IPv6, e.g. 127.0.0.1, ::1, [::1].\n"
+            "                     Default is dual-stack :: when available.\n"
+            "  --help, -h         Show this help and exit.\n"
+            "\n"
+            "Examples:\n"
+            "  mono --server\n"
+            "  mono --server 7777 --bind ::1\n"
+            "  mono --server --port 8080 --bind 0.0.0.0\n");
+    } else if (strcmp(topic, "--host") == 0) {
+        puts(
+            "--host [PORT]\n"
+            "  Start the graphical host lobby and listen for TCP + WebSocket clients.\n"
+            "  The browser client is served on the same port (dual-stack IPv4/IPv6).\n"
+            "\n"
+            "Arguments:\n"
+            "  [PORT]             Optional listen port (default 7777; 0 = ephemeral).\n"
+            "\n"
+            "Supported options:\n"
+            "  --vacation         Enable the Free Parking vacation pot house rule.\n"
+            "  --help, -h         Show this help and exit.\n"
+            "\n"
+            "Examples:\n"
+            "  mono --host\n"
+            "  mono --host 7777 --vacation\n");
+    } else if (strcmp(topic, "--join") == 0) {
+        puts(
+            "--join <TARGET>\n"
+            "  Connect to a host or dedicated-server room.\n"
+            "\n"
+            "Supported <TARGET> formats:\n"
+            "  XXXXX-XXXXX        Room code (IPv4:port encoding)\n"
+            "  host:port          Hostname/IPv4 and port\n"
+            "  [ipv6]:port        IPv6 literal and port\n"
+            "  host:port/ROOM     Direct dedicated-server room code\n"
+            "  ws://host:port/ws?room=CODE\n"
+            "                     WebSocket URL with optional room query\n"
+            "  https://.../?join=...\n"
+            "                     Join link\n"
+            "\n"
+            "Supported options:\n"
+            "  --help, -h         Show this help and exit.\n"
+            "\n"
+            "Examples:\n"
+            "  mono --join 127.0.0.1:7777\n"
+            "  mono --join [::1]:7777\n"
+            "  mono --join 127.0.0.1:7777/ROOMCODE\n");
+    } else if (strcmp(topic, "--offline") == 0) {
+        puts(
+            "--offline\n"
+            "  Start a local offline game immediately with bots and no networking.\n"
+            "\n"
+            "Supported options:\n"
+            "  --vacation         Enable the Free Parking vacation pot house rule.\n"
+            "  --help, -h         Show this help and exit.\n"
+            "\n"
+            "Examples:\n"
+            "  mono --offline\n"
+            "  mono --offline --vacation\n");
+    } else if (strcmp(topic, "--vacation") == 0) {
+        puts(
+            "--vacation\n"
+            "  Enable the Free Parking vacation pot house rule: taxes and fees\n"
+            "  accumulate and are collected by the next player to land on Free Parking.\n"
+            "\n"
+            "Supported with:\n"
+            "  --offline          Offline game\n"
+            "  --host             Hosted game\n"
+            "  (For --join the host's house rules apply.)\n"
+            "\n"
+            "Examples:\n"
+            "  mono --offline --vacation\n"
+            "  mono --host 7777 --vacation\n");
+    } else if (strcmp(topic, "--port") == 0) {
+        puts(
+            "--port <PORT>\n"
+            "  Set the listen port for --server. Range: 0..65535; 0 chooses an\n"
+            "  ephemeral port. Default: 7777.\n"
+            "\n"
+            "Used with:\n"
+            "  --server           Dedicated server mode (has no effect otherwise)\n"
+            "\n"
+            "Supported companion options:\n"
+            "  --bind <ADDR>      Bind address for --server\n"
+            "  --help, -h         Show this help and exit.\n"
+            "\n"
+            "Examples:\n"
+            "  mono --server --port 8080\n"
+            "  mono --server --port 8080 --bind 127.0.0.1\n");
+    } else if (strcmp(topic, "--bind") == 0) {
+        puts(
+            "--bind <ADDR>\n"
+            "  Bind address for --server. Accepts IPv4 literals, IPv6 literals,\n"
+            "  and bracketed IPv6 literals (e.g. 127.0.0.1, 0.0.0.0, ::1, [::1]).\n"
+            "  Default: dual-stack :: when available, otherwise IPv4 any.\n"
+            "\n"
+            "Used with:\n"
+            "  --server           Dedicated server mode (has no effect otherwise)\n"
+            "\n"
+            "Supported companion options:\n"
+            "  --port <PORT>      Listen port for --server\n"
+            "  --help, -h         Show this help and exit.\n"
+            "\n"
+            "Examples:\n"
+            "  mono --server 7777 --bind ::1\n"
+            "  mono --server --port 8080 --bind [::1]\n");
+    } else {
+        puts(
+            "-h, --help\n"
+            "  Print general CLI help and exit.\n"
+            "  Combine with another flag/option for detailed help:\n"
+            "    mono --server --help\n"
+            "    mono --host --help\n"
+            "    mono --join --help\n"
+            "    mono --offline --help\n"
+            "    mono --vacation --help\n"
+            "    mono --port --help\n"
+            "    mono --bind --help\n");
+    }
+}
+
+static int cli_handle_help(int argc, char **argv)
+{
+    int want = 0;
+    for (int i = 1; i < argc; i++)
+        if (cli_is_help(argv[i])) { want = 1; break; }
+    if (!want) return 0;
+    const char *topic = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (cli_is_help(argv[i])) continue;
+        if (cli_is_topic(argv[i])) { topic = argv[i]; break; }
+    }
+    if (topic) cli_print_topic_help(topic);
+    else cli_print_general_help();
+    return 1;
+}
 
 int main(int argc, char **argv)
 {
     MonoStatus err;
 
+    if (cli_handle_help(argc, argv)) return 0;
+
     app.rng = (uint32_t)time(NULL) ^ 0x5A17C0DEu;
     if (!app.rng) app.rng = 1;
+
+#if !defined(PLATFORM_WEB)
+    int server_mode = 0;
+    const char *server_bind = NULL;
+    uint16_t server_port = 7777;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--server") == 0) {
+            server_mode = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                char *end = NULL;
+                long p = strtol(argv[i + 1], &end, 10);
+                if (end && *end == '\0' && p >= 0 && p <= 65535) {
+                    server_port = (uint16_t)p;
+                    i++;
+                }
+            }
+        } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            long p = strtol(argv[++i], &end, 10);
+            if (end && *end == '\0' && p >= 0 && p <= 65535)
+                server_port = (uint16_t)p;
+        } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+            server_bind = argv[++i];
+        }
+    }
+    if (server_mode) return run_dedicated_server(server_bind, server_port);
+#endif
 
 #if defined(PLATFORM_WEB)
     // The page is served by the game host itself: join it by default.
     app.menu.mode = 2;
-    const char *ws_url = emscripten_run_script_string(
+    const char *ws_base = emscripten_run_script_string(
         "(location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws'");
+    const char *ws_url = emscripten_run_script_string(
+        "(location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws'+"
+        "(location.search&&location.search.indexOf('room=')>=0?location.search:'')");
     snprintf(app.menu.join_str, sizeof app.menu.join_str, "%s",
              ws_url ? ws_url : "ws://localhost:7777/ws");
+    if (ws_base && ws_base[0])
+        mono_str_copy(app.menu.browser_addr, sizeof app.menu.browser_addr, ws_base);
 #endif
 
     int init_w = 1280, init_h = 720;
@@ -970,6 +2025,9 @@ int main(int argc, char **argv)
     app.board = board_classic();
     if (!app.board) { renderer_destroy(app.r); return 1; }
     renderer_apply_board_look(app.r, app.board);
+
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--vacation") == 0) app.menu.vacation_pot = 1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--offline") == 0) {
@@ -995,6 +2053,7 @@ int main(int argc, char **argv)
         main_frame(&app);
 #endif
 
+    close_browser(&app);
     close_session(&app);
     renderer_destroy(app.r);
     board_free(app.board);

@@ -92,6 +92,35 @@ int main(void)
     net_client_destroy(c);
     net_server_destroy(s);
 
+    // IPv6 loopback (bracketed bind literal) when the host supports it.
+    slog = (Log){ 0 };
+    clog = (Log){ 0 };
+    NetServer *s6 = net_server_create("[::1]", 0, &scbs, &err);
+    if (s6) {
+        uint16_t port6 = net_server_port(s6);
+        char hp6[64];
+        snprintf(hp6, sizeof hp6, "[::1]:%u", port6);
+        ClientCallbacks ccbs6 = { c_msg, c_disc, &clog };
+        NetClient *c6 = net_client_connect(hp6, &ccbs6, &err);
+        CHECK(c6 != NULL, "IPv6 client object created");
+        if (c6) {
+            pump(s6, c6, 200);
+            CHECK(net_client_state(c6) == NC_CONNECTED, "IPv6 client connects");
+            CHECK(net_client_send(c6, "v6-hello", 8) == MONO_OK, "IPv6 send ok");
+            pump(s6, c6, 50);
+            CHECK(slog.n == 1 && !strcmp(slog.msgs[0], "v6-hello"),
+                  "IPv6 server got message");
+            net_server_send(s6, 1, "v6-reply", 8);
+            pump(s6, c6, 50);
+            CHECK(clog.n == 1 && !strcmp(clog.msgs[0], "v6-reply"),
+                  "IPv6 client got message");
+            net_client_destroy(c6);
+        }
+        net_server_destroy(s6);
+    } else {
+        printf("ipv6 loopback unavailable, skipped\n");
+    }
+
     if (failures) { printf("%d FAILURE(S)\n", failures); return 1; }
     puts("client tests passed");
     return 0;

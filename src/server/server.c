@@ -768,10 +768,21 @@ NetServer *net_server_create(const char *bind_addr, uint16_t port,
         return NULL;
     }
 
+    char bind_lit[128];
+    const char *bind_str = bind_addr;
+    if (bind_str && bind_str[0] == '[') {
+        size_t n = strlen(bind_str);
+        if (n > 2 && bind_str[n - 1] == ']' && n - 2 < sizeof bind_lit) {
+            memcpy(bind_lit, bind_str + 1, n - 2);
+            bind_lit[n - 2] = '\0';
+            bind_str = bind_lit;
+        }
+    }
+
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 
-    if (bind_addr && !strchr(bind_addr, ':')) {
+    if (bind_str && !strchr(bind_str, ':')) {
         // IPv4 literal: force a v4 socket
         close(fd);
         fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -784,14 +795,14 @@ NetServer *net_server_create(const char *bind_addr, uint16_t port,
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     }
 
-    if (bind_addr) {
+    if (bind_str) {
         struct sockaddr_in6 a6;
         struct sockaddr_in  a4;
-        if (strchr(bind_addr, ':')) {
+        if (strchr(bind_str, ':')) {
             memset(&a6, 0, sizeof a6);
             a6.sin6_family = AF_INET6;
             a6.sin6_port = htons(port);
-            if (inet_pton(AF_INET6, bind_addr, &a6.sin6_addr) != 1) {
+            if (inet_pton(AF_INET6, bind_str, &a6.sin6_addr) != 1) {
                 close(fd); net_loop_destroy(s->loop); free(s);
                 if (err) *err = MONO_EINVAL;
                 return NULL;
@@ -801,7 +812,7 @@ NetServer *net_server_create(const char *bind_addr, uint16_t port,
             memset(&a4, 0, sizeof a4);
             a4.sin_family = AF_INET;
             a4.sin_port = htons(port);
-            if (inet_pton(AF_INET, bind_addr, &a4.sin_addr) != 1) {
+            if (inet_pton(AF_INET, bind_str, &a4.sin_addr) != 1) {
                 close(fd); net_loop_destroy(s->loop); free(s);
                 if (err) *err = MONO_EINVAL;
                 return NULL;

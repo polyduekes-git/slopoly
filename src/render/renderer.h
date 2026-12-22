@@ -15,6 +15,7 @@
 #include "../common/mono.h"
 #include "../game/rules.h"
 #include "../game/board.h"
+#include "../server/proto.h"
 
 typedef struct Renderer Renderer;
 
@@ -72,9 +73,27 @@ typedef struct {
     int     max_players;      // host lobby player cap (min 2, default 8)
     char    max_players_text[8];
     int     max_players_focus;
+    // Dedicated-server room browser / create-room settings.
+    int     browser_view;     // 0 = public room list, 1 = create room modal
+    char    browser_addr[128];
+    char    room_name[PROTO_ROOM_NAME_LEN];
+    int     room_private;
+    int     browser_connected;
+    int     browser_count;
+    int     browser_sel;
+    int     browser_scroll;
+    RoomListEntry browser_rooms[PROTO_ROOM_LIST_MAX];
     int     connecting;       // 1 while waiting for client handshake
     char    status_msg[128];
 } RendererMenuState;
+
+#define MENU_ACT_LAUNCH          1
+#define MENU_ACT_BROWSER_JOIN   10
+#define MENU_ACT_BROWSER_REFRESH 11
+#define MENU_ACT_BROWSER_CREATE 12
+#define MENU_ACT_BROWSER_CONNECT 13
+#define MENU_ACT_BROWSER_DISCONNECT 14
+#define MENU_ACT_BROWSER_SUBMIT_CREATE 15
 
 Renderer *renderer_create(int width, int height, const char *title,
                           MonoStatus *err);

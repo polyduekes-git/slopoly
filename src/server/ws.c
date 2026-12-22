@@ -176,8 +176,10 @@ size_t ws_frame_header_len(size_t payload_len)
 size_t ws_frame_encode(uint8_t opcode, const uint8_t *payload, size_t len,
                        uint8_t *out, size_t cap)
 {
+    if (!out) return 0;
     size_t hdr = ws_frame_header_len(len);
-    if (hdr + len > cap) return 0;
+    if (hdr > cap || len > cap - hdr) return 0;
+    if (len && !payload) return 0;
     out[0] = (uint8_t)(0x80 | opcode);     // FIN + opcode
     if (len < 126) {
         out[1] = (uint8_t)len;
@@ -351,22 +353,22 @@ int ws_parser_feed(WsParser *p, const uint8_t *buf, size_t len,
             // complete frame
             if (is_ctl) {
                 int cont = deliver(p->opcode, p->ctl, p->ctl_len, cb, ctx);
-                p->ctl_len = 0;
                 if (!cont) return (int)off;
+                p->ctl_len = 0;
             } else if (p->opcode == WS_OPCODE_CONT) {
                 if (!p->in_fragment) { p->error = 1; return -1; }
                 if (p->fin) {
                     int cont = deliver(p->msg_opcode, p->msg, p->msg_len, cb, ctx);
+                    if (!cont) return (int)off;
                     p->msg_len = 0;
                     p->in_fragment = 0;
-                    if (!cont) return (int)off;
                 }
             } else if (p->opcode == WS_OPCODE_TEXT || p->opcode == WS_OPCODE_BINARY) {
                 if (p->in_fragment) { p->error = 1; return -1; }
                 if (p->fin) {
                     int cont = deliver(p->opcode, p->msg, p->msg_len, cb, ctx);
-                    p->msg_len = 0;
                     if (!cont) return (int)off;
+                    p->msg_len = 0;
                 } else {
                     p->in_fragment = 1;
                     p->msg_opcode = p->opcode;

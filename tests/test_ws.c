@@ -43,6 +43,15 @@ static int collect(void *ctx, uint8_t opcode, const uint8_t *data, size_t len)
     return 1;
 }
 
+static int abort_on_first(void *ctx, uint8_t opcode, const uint8_t *data,
+                          size_t len)
+{
+    Collected *c = ctx;
+    (void)opcode; (void)data; (void)len;
+    c->n++;
+    return 0;
+}
+
 static void test_handshake(void)
 {
     const char *req =
@@ -102,6 +111,15 @@ static void test_frames(void)
           "ping delivered in order");
     CHECK(c.n == 2 && c.ops[1] == WS_OPCODE_TEXT && !strcmp(c.msgs[1], "hello"),
           "fragments assembled");
+
+    // A callback abort (connection dropped) must stop the parser immediately.
+    WsParser abp;
+    ws_parser_init(&abp);
+    Collected ab = { 0 };
+    used = ws_parser_feed(&abp, stream, m, abort_on_first, &ab);
+    CHECK(ab.n == 1 && used == (int)(f1 + pg) && !abp.error,
+          "callback abort stops parser after delivered frame");
+    ws_parser_free(&abp);
 
     // byte-at-a-time feeding must produce the same result; the parser may
     // consume 0 bytes when a header is split, so retain the leftovers

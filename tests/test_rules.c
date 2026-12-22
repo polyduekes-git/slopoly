@@ -1136,9 +1136,119 @@ static void test_security_and_replay(void)
     ProtoMsg sm = { .type = MSG_HELLO, .body = short_body, .body_len = sizeof short_body };
     uint16_t ver = 0;
     char name[MONO_NAME_LEN];
+    char room[MONO_ROOM_LEN];
     uint64_t tok = 0;
-    CHECK(proto_read_hello(&sm, &ver, name, &tok) == MONO_EINVAL,
+    CHECK(proto_read_hello(&sm, &ver, name, &tok, room, sizeof room) == MONO_EINVAL,
           "short HELLO read rejected");
+
+    // Room codes + HELLO room field roundtrip.
+    char nrm[MONO_ROOM_LEN];
+    mono_normalize_room("ab c-1_?Z", nrm, sizeof nrm);
+    CHECK(strcmp(nrm, "ABC-1_Z") == 0, "room code normalization");
+    mono_normalize_room("", nrm, sizeof nrm);
+    CHECK(nrm[0] == '\0', "empty room code");
+    char clean[96], rroom[MONO_ROOM_LEN];
+    mono_split_room_target("127.0.0.1:7777/room-a", clean, sizeof clean,
+                           rroom, sizeof rroom);
+    CHECK(strcmp(clean, "127.0.0.1:7777") == 0 &&
+          strcmp(rroom, "ROOM-A") == 0, "room split host:port/room");
+    mono_split_room_target("ws://[::1]:7777/ws?room=abc", clean, sizeof clean,
+                           rroom, sizeof rroom);
+    CHECK(strcmp(clean, "ws://[::1]:7777/ws?room=abc") == 0 &&
+          strcmp(rroom, "ABC") == 0, "room split ws query");
+    mono_split_room_target("127.0.0.1:7777", clean, sizeof clean,
+                           rroom, sizeof rroom);
+    CHECK(strcmp(clean, "127.0.0.1:7777") == 0 && rroom[0] == '\0',
+          "room split plain target");
+    uint8_t hbuf[128];
+    size_t hn = proto_build_hello(hbuf, sizeof hbuf, "Alice", 0x123456789ULL,
+                                  "room-x");
+    CHECK(hn > 0, "HELLO with room builds");
+    ProtoMsg hm;
+    CHECK(proto_parse(hbuf, hn, &hm) == 1, "HELLO parses");
+    char hname[MONO_NAME_LEN], hroom[MONO_ROOM_LEN];
+    uint16_t hver = 0;
+    uint64_t htok = 0;
+    CHECK(proto_read_hello(&hm, &hver, hname, &htok,
+                           hroom, sizeof hroom) == MONO_OK, "HELLO with room reads");
+    CHECK(hver == PROTO_VERSION && strcmp(hname, "Alice") == 0 &&
+          htok == 0x123456789ULL && strcmp(hroom, "room-x") == 0,
+          "HELLO with room fields match");
+    CHECK(proto_parse(hbuf, hn - 1, &hm) == 1 &&
+          proto_read_hello(&hm, &hver, hname, &htok,
+                           hroom, sizeof hroom) == MONO_EINVAL,
+          "truncated HELLO rejected");
+
+    // Room browser / room creation protocol roundtrips.
+    uint8_t rlbuf[512];
+    RoomListEntry rl[2];
+    memset(rl, 0, sizeof rl);
+    mono_str_copy(rl[0].code, sizeof rl[0].code, "ABCDEFGHJKLM");
+    mono_str_copy(rl[0].name, sizeof rl[0].name, "Public Party");
+    mono_str_copy(rl[0].board, sizeof rl[0].board, "Neon Circuit");
+    rl[0].players = 3; rl[0].max_players = 12; rl[0].phase = PH_LOBBY;
+    rl[0].allow_mortgage = 0; rl[0].rent_in_jail = 1;
+    rl[0].auction_on_decline = 0; rl[0].vacation_pot = 1;
+    rl[0].start_cash = 2000;
+    mono_str_copy(rl[1].code, sizeof rl[1].code, "ZYXWVUTSRQPN");
+    mono_str_copy(rl[1].name, sizeof rl[1].name, "Second");
+    mono_str_copy(rl[1].board, sizeof rl[1].board, "Classic");
+    rl[1].players = 1; rl[1].max_players = 8; rl[1].phase = PH_ROLL;
+    rl[1].start_cash = 1500;
+    size_t rln = proto_build_room_list(rlbuf, sizeof rlbuf, rl, 2);
+    CHECK(rln > 0, "room list builds");
+    ProtoMsg rlm;
+    CHECK(proto_parse(rlbuf, rln, &rlm) == 1, "room list parses");
+    RoomListEntry rlo[4];
+    CHECK(proto_read_room_list(&rlm, rlo, 4) == 2, "room list reads two entries");
+    CHECK(strcmp(rlo[0].code, "ABCDEFGHJKLM") == 0 &&
+          strcmp(rlo[0].name, "Public Party") == 0 &&
+          strcmp(rlo[0].board, "Neon Circuit") == 0 &&
+          rlo[0].players == 3 && rlo[0].max_players == 12 &&
+          rlo[0].phase == PH_LOBBY && rlo[0].start_cash == 2000 &&
+          rlo[0].allow_mortgage == 0 && rlo[0].rent_in_jail == 1 &&
+          rlo[0].auction_on_decline == 0 && rlo[0].vacation_pot == 1,
+          "room list entry fields roundtrip");
+    CHECK(proto_read_room_list(&rlm, rlo, 1) == 1, "room list read clamped to max");
+
+    RoomSettings crs;
+    memset(&crs, 0, sizeof crs);
+    mono_str_copy(crs.name, sizeof crs.name, "My Room");
+    crs.max_players = 10; crs.is_private = 1; crs.start_cash = 1800;
+    crs.allow_mortgage = 1; crs.rent_in_jail = 0;
+    crs.auction_on_decline = 1; crs.vacation_pot = 0;
+    const char *bt = "name | Custom\n";
+    uint8_t crbuf[256];
+    size_t crn = proto_build_room_create(crbuf, sizeof crbuf, &crs, bt, strlen(bt));
+    CHECK(crn > 0, "room create builds");
+    ProtoMsg crm;
+    CHECK(proto_parse(crbuf, crn, &crm) == 1, "room create parses");
+    RoomSettings crs2;
+    char *bt2 = NULL;
+    size_t bl2 = 0;
+    CHECK(proto_read_room_create(&crm, &crs2, &bt2, &bl2) == MONO_OK,
+          "room create reads");
+    CHECK(strcmp(crs2.name, "My Room") == 0 && crs2.max_players == 10 &&
+          crs2.is_private == 1 && crs2.start_cash == 1800 &&
+          crs2.allow_mortgage == 1 && crs2.rent_in_jail == 0 &&
+          crs2.auction_on_decline == 1 && crs2.vacation_pot == 0,
+          "room create settings roundtrip");
+    CHECK(bt2 && bl2 == strlen(bt) && memcmp(bt2, bt, bl2) == 0,
+          "room create board text roundtrip");
+    free(bt2);
+    CHECK(proto_parse(crbuf, crn - 2, &crm) == 1 &&
+          proto_read_room_create(&crm, &crs2, &bt2, &bl2) != MONO_OK,
+          "truncated room create rejected");
+
+    uint8_t rc_buf[64];
+    size_t rc_n = proto_build_room_created(rc_buf, sizeof rc_buf, "ABCDEFGHJKLM");
+    CHECK(rc_n > 0, "room created builds");
+    ProtoMsg rcm;
+    char rc_code[MONO_ROOM_LEN];
+    CHECK(proto_parse(rc_buf, rc_n, &rcm) == 1 &&
+          proto_read_room_created(&rcm, rc_code, sizeof rc_code) == MONO_OK &&
+          strcmp(rc_code, "ABCDEFGHJKLM") == 0,
+          "room created roundtrip");
 }
 
 int main(void)

@@ -288,6 +288,7 @@ Renderer *renderer_create(int width, int height, const char *title,
     if (width <= 0) width = 1280;
     if (height <= 0) height = 720;
 
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     InitWindow(width, height, title ? title : "Monopoly");
     if (!IsWindowReady()) {
         if (err) *err = MONO_ENOTSUP;
@@ -723,6 +724,8 @@ static void draw_input_field(Renderer *r, Rectangle rc, const char *label,
 static int  draw_slider(Rectangle rc, int32_t *val, int32_t lo, int32_t hi,
                         int32_t step, int enabled);
 static void text_edit_digits(char *buf, size_t cap);
+static void draw_text_fit(Renderer *r, const char *text, Vector2 pos,
+                          float maxw, float size, Color col);
 
 static void draw_house_rules_panel(Renderer *r, RendererMenuState *m,
                                    float px, float py, float pw)
@@ -732,7 +735,7 @@ static void draw_house_rules_panel(Renderer *r, RendererMenuState *m,
     float colW = (pw - 56.0f) * 0.5f;
     float y = py + 24.0f;
 
-    if (m->mode == 1) {
+    if (m->mode == 1 || (m->mode == 3 && m->browser_view == 1)) {
         draw_text_crisp(r->fontSmall, "Lobby Cap",
                         (Vector2){ px + 24.0f, y + 7.0f }, 17.0f, LIGHTGRAY);
         Rectangle capRc = { px + pw - 24.0f - 102.0f, y, 102.0f, 34.0f };
@@ -843,6 +846,88 @@ static void draw_house_rules_panel(Renderer *r, RendererMenuState *m,
                     (Vector2){ px + 68.0f, y + 8.0f }, 18.0f, YELLOW);
 }
 
+static int draw_create_room_modal(Renderer *r, RendererMenuState *m)
+{
+    float W = (float)GetScreenWidth(), H = (float)GetScreenHeight();
+    DrawRectangle(0, 0, (int)W, (int)H, Fade(BLACK, 0.58f));
+
+    float pw = 560.0f, ph = 520.0f;
+    if (pw > W - 28.0f) pw = W - 28.0f;
+    if (ph > H - 24.0f) ph = H - 24.0f;
+    float px = (W - pw) * 0.5f, py = (H - ph) * 0.5f;
+    DrawRectangleRounded((Rectangle){ px + 10, py + 14, pw, ph },
+                         0.05f, 8, Fade(BLACK, 0.55f));
+    DrawRectangleRounded((Rectangle){ px, py, pw, ph },
+                         0.05f, 8, (Color){ 22, 30, 46, 248 });
+    DrawRectangleRoundedLinesEx((Rectangle){ px, py, pw, ph },
+                                0.05f, 8, 2.0f, GOLD);
+
+    draw_text_crisp(r->font, "CREATE ROOM",
+                    (Vector2){ px + 24.0f, py + 14.0f }, 24.0f, GOLD);
+    if (draw_button_sz(r, (Rectangle){ px + pw - 44.0f, py + 10.0f, 32.0f, 30.0f },
+                       "X", 17.0f, (Color){ 110, 44, 48, 255 }, RED, 1)) {
+        m->browser_view = 0;
+        m->focus = 0;
+        return 0;
+    }
+
+    Rectangle nameRc = { px + 24.0f, py + 86.0f, pw - 48.0f, 40.0f };
+    draw_input_field(r, nameRc, "Room Name", m->room_name,
+                     m->focus == 2, "Room");
+    web_register_field(r, nameRc, m->room_name, sizeof m->room_name, 0, 1);
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+        CheckCollisionPointRec(GetMousePosition(), nameRc)) {
+        m->focus = 2;
+        m->start_cash_focus = 0;
+        m->max_players_focus = 0;
+    }
+    if (IsKeyPressed(KEY_TAB)) {
+        m->focus = (m->focus == 2) ? -1 : 2;
+        m->start_cash_focus = 0;
+        m->max_players_focus = 0;
+    }
+    if (m->focus == 2)
+        text_edit_buf(m->room_name, sizeof m->room_name, 1);
+
+    int priv = m->room_private ? 1 : 0;
+    if (draw_button_sz(r, (Rectangle){ px + 24.0f, py + 144.0f, 230.0f, 34.0f },
+                       priv ? "Visibility: Private" : "Visibility: Public",
+                       17.0f,
+                       priv ? (Color){ 110, 44, 48, 240 }
+                            : (Color){ 36, 98, 66, 240 },
+                       priv ? RED : GOLD, 1)) {
+        m->room_private = !m->room_private;
+        m->focus = -1;
+    }
+    draw_text_crisp(r->fontSmall,
+                    priv ? "Hidden from the room browser"
+                         : "Listed in the room browser",
+                    (Vector2){ px + 270.0f, py + 152.0f }, 16.0f, LIGHTGRAY);
+
+    draw_house_rules_panel(r, m, px, py + 200.0f, pw);
+
+    if (m->status_msg[0]) {
+        draw_text_fit(r, m->status_msg, (Vector2){ px + 24.0f, py + ph - 92.0f },
+                      pw - 48.0f, 17.0f, RED);
+    }
+
+    float bw = (pw - 56.0f) * 0.5f;
+    if (draw_button_sz(r, (Rectangle){ px + 24.0f, py + ph - 52.0f, bw, 38.0f },
+                       "Cancel", 18.0f, (Color){ 60, 60, 72, 255 }, LIGHTGRAY, 1)) {
+        m->browser_view = 0;
+        m->focus = 0;
+        return 0;
+    }
+    if (draw_button_sz(r, (Rectangle){ px + 32.0f + bw, py + ph - 52.0f, bw, 38.0f },
+                       "Create Room", 18.0f, (Color){ 46, 130, 82, 255 }, GOLD,
+                       m->browser_connected)) {
+        m->browser_view = 0;
+        m->focus = 0;
+        return MENU_ACT_BROWSER_SUBMIT_CREATE;
+    }
+    return 0;
+}
+
 int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
 {
     if (!r || !m) return 0;
@@ -877,6 +962,9 @@ int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
         renderer_cycle_bg_pattern(r);
     }
 
+    if (m->mode == 3 && m->browser_view == 1)
+        return draw_create_room_modal(r, m);
+
     float pw = 560.0f, ph = 540.0f;
     if (pw > W - 28.0f) pw = W - 28.0f;
     if (ph > H - titleRc.y - 140.0f) ph = H - titleRc.y - 140.0f;
@@ -891,9 +979,9 @@ int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
     DrawRectangleRoundedLinesEx((Rectangle){ px, py, pw, ph },
                                 0.05f, 8, 2.0f, Fade(WHITE, 0.35f));
 
-    const char *modes[3] = { "Create (Offline)", "Host Game", "Join Game" };
-    float tabW = (pw - 48.0f) / 3.0f;
-    for (int i = 0; i < 3; i++) {
+    const char *modes[4] = { "Offline", "Host", "Join", "Rooms" };
+    float tabW = (pw - 56.0f) / 4.0f;
+    for (int i = 0; i < 4; i++) {
         Rectangle tabRc = { px + 16.0f + i * (tabW + 8.0f), py + 14.0f, tabW, 40.0f };
         Color bg = (m->mode == i) ? (Color){ 42, 92, 130, 255 } : (Color){ 30, 38, 56, 230 };
         Color bd = (m->mode == i) ? GOLD : Fade(WHITE, 0.3f);
@@ -901,6 +989,9 @@ int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
             m->mode = i;
             m->status_msg[0] = '\0';
             m->max_players_focus = 0;
+            m->start_cash_focus = 0;
+            m->browser_view = 0;
+            m->focus = 0;
         }
     }
 
@@ -938,7 +1029,7 @@ int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
             m->max_players_focus = 0;
         }
         draw_house_rules_panel(r, m, px, py + 216.0f, pw);
-    } else {
+    } else if (m->mode == 2) {
         Rectangle joinRc = { px + 24.0f, py + 168.0f, pw - 48.0f, 42.0f };
         draw_input_field(r, joinRc, "Room Code, Host:Port, or http:// Link",
                          m->join_str, m->focus == 1, "127.0.0.1:7777 or XXXXX-XXXXX");
@@ -955,6 +1046,133 @@ int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
         draw_text_crisp(r->fontSmall,
                         "Disconnected mid-game? Reconnect with same name.",
                         (Vector2){ px + 24.0f, py + 250.0f }, 17.0f, LIGHTGRAY);
+    } else {
+        Rectangle addrRc = { px + 24.0f, py + 156.0f, pw - 48.0f - 112.0f, 38.0f };
+        Rectangle connRc = { px + pw - 24.0f - 104.0f, py + 156.0f, 104.0f, 38.0f };
+        draw_input_field(r, addrRc, "Server Address (host:port or ws://)",
+                         m->browser_addr, m->focus == 1, "127.0.0.1:7777");
+        web_register_field(r, addrRc, m->browser_addr, sizeof m->browser_addr, 0, 0);
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+            CheckCollisionPointRec(GetMousePosition(), addrRc)) {
+            m->focus = 1;
+            m->start_cash_focus = 0;
+            m->max_players_focus = 0;
+        }
+        if (draw_button_sz(r, connRc,
+                           m->browser_connected ? "Disconnect" : "Connect",
+                           17.0f,
+                           m->browser_connected ? (Color){ 110, 44, 48, 240 }
+                                                : (Color){ 42, 92, 130, 240 },
+                           m->browser_connected ? RED : SKYBLUE, 1)) {
+            trigger = m->browser_connected ? MENU_ACT_BROWSER_DISCONNECT
+                                           : MENU_ACT_BROWSER_CONNECT;
+        }
+        if (m->status_msg[0]) {
+            draw_text_fit(r, m->status_msg, (Vector2){ px + 24.0f, py + 204.0f },
+                          pw - 48.0f, 17.0f,
+                          m->connecting ? YELLOW
+                                        : (m->browser_connected ? SKYBLUE : LIGHTGRAY));
+        } else {
+            draw_text_crisp(r->fontSmall,
+                            m->browser_connected
+                                ? "Select a public room or create one."
+                                : "Connect to browse public rooms.",
+                            (Vector2){ px + 24.0f, py + 204.0f }, 17.0f,
+                            m->browser_connected ? SKYBLUE : LIGHTGRAY);
+        }
+
+        Rectangle listRc = { px + 24.0f, py + 232.0f, pw - 48.0f, 166.0f };
+        DrawRectangleRounded(listRc, 0.04f, 6, (Color){ 14, 20, 32, 230 });
+        DrawRectangleRoundedLinesEx(listRc, 0.04f, 6, 1.0f, Fade(WHITE, 0.2f));
+        draw_text_crisp(r->fontSmall, "Public Rooms",
+                        (Vector2){ listRc.x + 10.0f, listRc.y + 7.0f }, 17.0f, SKYBLUE);
+        if (m->browser_connected && m->browser_count > 0) {
+            draw_text_crisp(r->fontSmall, TextFormat("%d", m->browser_count),
+                            (Vector2){ listRc.x + listRc.width - 34.0f,
+                                       listRc.y + 7.0f }, 17.0f, LIGHTGRAY);
+        }
+
+        float rows_top = listRc.y + 30.0f;
+        float row_h = 25.0f;
+        int rows = (int)((listRc.height - 34.0f) / row_h);
+        if (rows < 1) rows = 1;
+        Vector2 mp = GetMousePosition();
+        int over_list = CheckCollisionPointRec(mp, listRc);
+        if (over_list && m->browser_count > rows) {
+            float wheel = GetMouseWheelMove();
+            if (wheel > 0.0f) m->browser_scroll--;
+            else if (wheel < 0.0f) m->browser_scroll++;
+        }
+        int max_scroll = m->browser_count > rows ? m->browser_count - rows : 0;
+        if (m->browser_scroll < 0) m->browser_scroll = 0;
+        if (m->browser_scroll > max_scroll) m->browser_scroll = max_scroll;
+        if (m->browser_count <= 0) {
+            m->browser_sel = -1;
+        } else {
+            if (m->browser_sel < 0) m->browser_sel = 0;
+            if (m->browser_sel >= m->browser_count)
+                m->browser_sel = m->browser_count - 1;
+        }
+
+        if (!m->browser_connected) {
+            draw_text_crisp(r->fontSmall, "Not connected.",
+                            (Vector2){ listRc.x + 12.0f, rows_top + 6.0f },
+                            17.0f, GRAY);
+        } else if (m->browser_count == 0) {
+            draw_text_crisp(r->fontSmall, "No public rooms yet. Create one!",
+                            (Vector2){ listRc.x + 12.0f, rows_top + 6.0f },
+                            17.0f, GRAY);
+        } else {
+            for (int i = 0; i < rows; i++) {
+                int idx = m->browser_scroll + i;
+                if (idx >= m->browser_count) break;
+                const RoomListEntry *e = &m->browser_rooms[idx];
+                Rectangle rowRc = { listRc.x + 4.0f, rows_top + i * row_h,
+                                    listRc.width - 8.0f, row_h - 2.0f };
+                int hov = CheckCollisionPointRec(mp, rowRc);
+                if (idx == m->browser_sel)
+                    DrawRectangleRounded(rowRc, 0.2f, 4, (Color){ 42, 92, 130, 230 });
+                else if (hov)
+                    DrawRectangleRounded(rowRc, 0.2f, 4, Fade(WHITE, 0.08f));
+                if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+                    m->browser_sel = idx;
+                const char *ph = e->phase == PH_LOBBY ? "lobby"
+                               : e->phase == PH_GAME_OVER ? "over" : "playing";
+                char line[128];
+                snprintf(line, sizeof line, "%s  [%u/%u]  %s  (%s)",
+                         e->name[0] ? e->name : "Room",
+                         (unsigned)e->players, (unsigned)e->max_players,
+                         e->board[0] ? e->board : "Classic", ph);
+                draw_text_fit(r, line, (Vector2){ rowRc.x + 8.0f, rowRc.y + 4.0f },
+                              rowRc.width - 16.0f, 16.0f,
+                              idx == m->browser_sel ? GOLD : WHITE);
+            }
+        }
+
+        float bw3 = (pw - 48.0f - 16.0f) / 3.0f;
+        float by3 = py + 408.0f;
+        int can_join = m->browser_connected && m->browser_sel >= 0 &&
+                       m->browser_sel < m->browser_count &&
+                       m->browser_rooms[m->browser_sel].phase == PH_LOBBY;
+        if (draw_button_sz(r, (Rectangle){ px + 24.0f, by3, bw3, 38.0f },
+                           "Refresh", 17.0f, (Color){ 42, 92, 130, 240 }, SKYBLUE,
+                           m->browser_connected))
+            trigger = MENU_ACT_BROWSER_REFRESH;
+        if (draw_button_sz(r, (Rectangle){ px + 32.0f + bw3, by3, bw3, 38.0f },
+                           "Join Selected", 17.0f, (Color){ 46, 130, 82, 240 }, GOLD,
+                           can_join))
+            trigger = MENU_ACT_BROWSER_JOIN;
+        if (draw_button_sz(r, (Rectangle){ px + 40.0f + 2.0f * bw3, by3, bw3, 38.0f },
+                           "Create Room", 17.0f, (Color){ 110, 74, 34, 240 }, ORANGE,
+                           m->browser_connected)) {
+            m->browser_view = 1;
+            m->focus = 2;
+            m->start_cash_focus = 0;
+            m->max_players_focus = 0;
+        }
+        draw_text_crisp(r->fontSmall,
+                        "Public rooms only. Private rooms need their room code.",
+                        (Vector2){ px + 24.0f, py + 458.0f }, 16.0f, LIGHTGRAY);
     }
 
     if (IsKeyPressed(KEY_TAB) && m->mode != 0) {
@@ -966,21 +1184,24 @@ int renderer_draw_main_screen(Renderer *r, RendererMenuState *m)
         if (m->focus == 0) text_edit_buf(m->name, sizeof m->name, 1);
         else if (m->focus == 1 && m->mode == 1) text_edit_buf(m->port_str, sizeof m->port_str, 0);
         else if (m->focus == 1 && m->mode == 2) text_edit_buf(m->join_str, sizeof m->join_str, 0);
+        else if (m->focus == 1 && m->mode == 3) text_edit_buf(m->browser_addr, sizeof m->browser_addr, 0);
     }
 
-    if (m->status_msg[0]) {
-        draw_text_crisp(r->fontSmall, m->status_msg,
-                        (Vector2){ px + 24.0f, py + ph - 96.0f }, 17.0f,
-                        m->connecting ? YELLOW : RED);
-    }
+    if (m->mode != 3) {
+        if (m->status_msg[0]) {
+            draw_text_crisp(r->fontSmall, m->status_msg,
+                            (Vector2){ px + 24.0f, py + ph - 96.0f }, 17.0f,
+                            m->connecting ? YELLOW : RED);
+        }
 
-    const char *goLabel = m->mode == 0 ? "Start Offline Game"
-                        : m->mode == 1 ? "Create Host Lobby"
-                        : (m->connecting ? "Connecting..." : "Connect to Host");
-    Rectangle goRc = { px + 24.0f, py + ph - 62.0f, pw - 48.0f, 46.0f };
-    if (draw_button(r, goRc, goLabel, (Color){ 46, 130, 82, 255 }, GOLD, !m->connecting) ||
-        (!m->connecting && IsKeyPressed(KEY_ENTER))) {
-        trigger = 1;
+        const char *goLabel = m->mode == 0 ? "Start Offline Game"
+                            : m->mode == 1 ? "Create Host Lobby"
+                            : (m->connecting ? "Connecting..." : "Connect to Host");
+        Rectangle goRc = { px + 24.0f, py + ph - 62.0f, pw - 48.0f, 46.0f };
+        if (draw_button(r, goRc, goLabel, (Color){ 46, 130, 82, 255 }, GOLD, !m->connecting) ||
+            (!m->connecting && IsKeyPressed(KEY_ENTER))) {
+            trigger = 1;
+        }
     }
 
     draw_text_crisp(r->fontSmall, "TAB: Switch Field   G: Switch Background",
@@ -1011,18 +1232,28 @@ int renderer_draw_lobby(Renderer *r, const GameState *g, int is_host,
                     (Vector2){ px + 24.0f, py + 18.0f }, 24.0f, GOLD);
 
     if (is_host) {
-        draw_text_crisp(r->fontSmall,
-                        TextFormat("Direct Address:  %s:%u",
-                                   lan_ip ? lan_ip : "127.0.0.1", (unsigned)port),
-                        (Vector2){ px + 24.0f, py + 54.0f }, 18.0f, WHITE);
-        draw_text_crisp(r->fontSmall,
-                        TextFormat("Room Code:       %s",
-                                   (room_code && room_code[0]) ? room_code : "(local)"),
-                        (Vector2){ px + 24.0f, py + 78.0f }, 18.0f, YELLOW);
-        draw_text_crisp(r->fontSmall,
-                        TextFormat("Browser Link:    http://%s:%u",
-                                   lan_ip ? lan_ip : "127.0.0.1", (unsigned)port),
-                        (Vector2){ px + 24.0f, py + 102.0f }, 18.0f, SKYBLUE);
+        if (port == 0) {
+            draw_text_crisp(r->fontSmall,
+                            TextFormat("Dedicated Room:  %s",
+                                       (room_code && room_code[0]) ? room_code : "MAIN"),
+                            (Vector2){ px + 24.0f, py + 54.0f }, 18.0f, YELLOW);
+            draw_text_crisp(r->fontSmall,
+                            "Waiting for players to join this room...",
+                            (Vector2){ px + 24.0f, py + 78.0f }, 18.0f, SKYBLUE);
+        } else {
+            draw_text_crisp(r->fontSmall,
+                            TextFormat("Direct Address:  %s:%u",
+                                       lan_ip ? lan_ip : "127.0.0.1", (unsigned)port),
+                            (Vector2){ px + 24.0f, py + 54.0f }, 18.0f, WHITE);
+            draw_text_crisp(r->fontSmall,
+                            TextFormat("Room Code:       %s",
+                                       (room_code && room_code[0]) ? room_code : "(local)"),
+                            (Vector2){ px + 24.0f, py + 78.0f }, 18.0f, YELLOW);
+            draw_text_crisp(r->fontSmall,
+                            TextFormat("Browser Link:    http://%s:%u",
+                                       lan_ip ? lan_ip : "127.0.0.1", (unsigned)port),
+                            (Vector2){ px + 24.0f, py + 102.0f }, 18.0f, SKYBLUE);
+        }
     } else {
         draw_text_crisp(r->fontSmall, "Waiting for host to start the game...",
                         (Vector2){ px + 24.0f, py + 58.0f }, 18.0f, SKYBLUE);

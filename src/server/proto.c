@@ -18,7 +18,7 @@ typedef struct {
 static int w_bytes(W *w, const void *p, size_t len)
 {
     if (w->n + len > w->cap) return 0;
-    memcpy(w->buf + w->n, p, len);
+    if (len) memcpy(w->buf + w->n, p, len);
     w->n += len;
     return 1;
 }
@@ -200,13 +200,15 @@ void proto_action_free(Action *a)
 // --- message builders -------------------------------------------------------
 
 size_t proto_build_hello(uint8_t *buf, size_t cap, const char *name,
-                         uint64_t resume_token)
+                         uint64_t resume_token, const char *room)
 {
     size_t len = strnlen(name, MONO_NAME_LEN - 1);
+    size_t rlen = room ? strnlen(room, MONO_ROOM_LEN - 1) : 0;
     W w = { buf, cap, 0 };
     if (!w8(&w, MSG_HELLO) || !w16(&w, PROTO_VERSION) ||
         !w8(&w, (uint8_t)len) || !w_bytes(&w, name, len) ||
-        !w64(&w, resume_token))
+        !w64(&w, resume_token) ||
+        !w8(&w, (uint8_t)rlen) || !w_bytes(&w, room ? room : "", rlen))
         return 0;
     return w.n;
 }
@@ -303,7 +305,7 @@ int proto_parse(const uint8_t *buf, size_t len, ProtoMsg *out)
 }
 
 MonoStatus proto_read_hello(const ProtoMsg *m, uint16_t *version, char *name,
-                            uint64_t *resume_token)
+                            uint64_t *resume_token, char *room, size_t room_cap)
 {
     R r = { m->body, m->body_len, 0, 0 };
     uint16_t ver = r16(&r);
@@ -313,11 +315,17 @@ MonoStatus proto_read_hello(const ProtoMsg *m, uint16_t *version, char *name,
     r_bytes(&r, tmp, n);
     tmp[n] = 0;
     uint64_t tok = r64(&r);
+    uint8_t rn = r8(&r);
+    if (r.bad || rn >= MONO_ROOM_LEN) return MONO_EINVAL;
+    char rtmp[MONO_ROOM_LEN];
+    r_bytes(&r, rtmp, rn);
+    rtmp[rn] = 0;
     if (r.bad) return MONO_EINVAL;
 
     if (version) *version = ver;
     if (name) memcpy(name, tmp, (size_t)n + 1);
     if (resume_token) *resume_token = tok;
+    if (room && room_cap) mono_str_copy(room, room_cap, rtmp);
     return MONO_OK;
 }
 
@@ -369,5 +377,185 @@ MonoStatus proto_read_timer(const ProtoMsg *m, int32_t *turn_rem_ms,
     if (turn_rem_ms) *turn_rem_ms = tr;
     if (turn_limit_ms) *turn_limit_ms = tl;
     if (bid_rem_ms) *bid_rem_ms = br;
+    return MONO_OK;
+}
+
+// --- room browser / creation ------------------------------------------------
+
+static uint8_t room_rule_flags(uint8_t allow_mortgage, uint8_t rent_in_jail,
+                               uint8_t auction_on_decline, uint8_t vacation_pot)
+{
+    return (uint8_t)((allow_mortgage ? 1u : 0u) |
+                     (rent_in_jail ? 2u : 0u) |
+                     (auction_on_decline ? 4u : 0u) |
+                     (vacation_pot ? 8u : 0u));
+}
+
+size_t proto_build_room_list_req(uint8_t *buf, size_t cap)
+{
+    if (!buf || cap < 1) return 0;
+    buf[0] = MSG_ROOM_LIST;
+    return 1;
+}
+
+size_t proto_build_room_list(uint8_t *buf, size_t cap,
+                             const RoomListEntry *rooms, int count)
+{
+    if (!buf) return 0;
+    if (count < 0) count = 0;
+    if (count > PROTO_ROOM_LIST_MAX) count = PROTO_ROOM_LIST_MAX;
+    W w = { buf, cap, 0 };
+    if (!w8(&w, MSG_ROOM_LIST) || !w16(&w, (uint16_t)count)) return 0;
+    for (int i = 0; i < count; i++) {
+        const RoomListEntry *e = &rooms[i];
+        size_t clen = strnlen(e->code, MONO_ROOM_LEN - 1);
+        size_t nlen = strnlen(e->name, PROTO_ROOM_NAME_LEN - 1);
+        size_t blen = strnlen(e->board, BOARD_NAME_LEN - 1);
+        uint8_t flags = room_rule_flags(e->allow_mortgage, e->rent_in_jail,
+                                        e->auction_on_decline, e->vacation_pot);
+        if (!w8(&w, (uint8_t)clen) || !w_bytes(&w, e->code, clen) ||
+            !w8(&w, (uint8_t)nlen) || !w_bytes(&w, e->name, nlen) ||
+            !w8(&w, (uint8_t)blen) || !w_bytes(&w, e->board, blen) ||
+            !w16(&w, e->players) || !w16(&w, e->max_players) ||
+            !w8(&w, e->phase) || !wi32(&w, e->start_cash) ||
+            !w8(&w, flags))
+            return 0;
+    }
+    return w.n;
+}
+
+int proto_read_room_list(const ProtoMsg *m, RoomListEntry *out, int max)
+{
+    if (!m) return -1;
+    R r = { m->body, m->body_len, 0, 0 };
+    uint16_t count = r16(&r);
+    if (r.bad || count > PROTO_ROOM_LIST_MAX) return -1;
+    int n = 0;
+    for (uint16_t i = 0; i < count; i++) {
+        char code[MONO_ROOM_LEN], name[PROTO_ROOM_NAME_LEN],
+             board[BOARD_NAME_LEN];
+        uint8_t clen = r8(&r);
+        if (r.bad || clen >= MONO_ROOM_LEN) return -1;
+        r_bytes(&r, code, clen);
+        code[clen] = '\0';
+        uint8_t nlen = r8(&r);
+        if (r.bad || nlen >= PROTO_ROOM_NAME_LEN) return -1;
+        r_bytes(&r, name, nlen);
+        name[nlen] = '\0';
+        uint8_t blen = r8(&r);
+        if (r.bad || blen >= BOARD_NAME_LEN) return -1;
+        r_bytes(&r, board, blen);
+        board[blen] = '\0';
+        uint16_t players = r16(&r);
+        uint16_t max_players = r16(&r);
+        uint8_t phase = r8(&r);
+        int32_t cash = ri32(&r);
+        uint8_t flags = r8(&r);
+        if (r.bad) return -1;
+        if (out && n < max) {
+            RoomListEntry *e = &out[n];
+            memset(e, 0, sizeof *e);
+            mono_str_copy(e->code, sizeof e->code, code);
+            mono_str_copy(e->name, sizeof e->name, name);
+            mono_str_copy(e->board, sizeof e->board, board);
+            e->players = players;
+            e->max_players = max_players;
+            e->phase = phase;
+            e->start_cash = cash;
+            e->allow_mortgage = (flags & 1u) ? 1 : 0;
+            e->rent_in_jail = (flags & 2u) ? 1 : 0;
+            e->auction_on_decline = (flags & 4u) ? 1 : 0;
+            e->vacation_pot = (flags & 8u) ? 1 : 0;
+        }
+        n++;
+    }
+    return n > max ? max : n;
+}
+
+size_t proto_build_room_create(uint8_t *buf, size_t cap,
+                               const RoomSettings *rs, const char *board_text,
+                               size_t board_len)
+{
+    if (!buf || !rs || board_len > PROTO_MAX_ROOM_BOARD) return 0;
+    size_t nlen = strnlen(rs->name, PROTO_ROOM_NAME_LEN - 1);
+    uint8_t flags = room_rule_flags(rs->allow_mortgage, rs->rent_in_jail,
+                                    rs->auction_on_decline, rs->vacation_pot);
+    W w = { buf, cap, 0 };
+    if (!w8(&w, MSG_ROOM_CREATE) ||
+        !w8(&w, (uint8_t)nlen) || !w_bytes(&w, rs->name, nlen) ||
+        !w16(&w, rs->max_players) ||
+        !w8(&w, rs->is_private ? 1u : 0u) ||
+        !w8(&w, flags) ||
+        !wi32(&w, rs->start_cash) ||
+        !w32(&w, (uint32_t)board_len) ||
+        !w_bytes(&w, board_text ? board_text : "", board_len))
+        return 0;
+    return w.n;
+}
+
+MonoStatus proto_read_room_create(const ProtoMsg *m, RoomSettings *out,
+                                  char **board_text, size_t *board_len)
+{
+    if (!m || !out) return MONO_EINVAL;
+    if (board_text) *board_text = NULL;
+    if (board_len) *board_len = 0;
+    memset(out, 0, sizeof *out);
+    R r = { m->body, m->body_len, 0, 0 };
+    uint8_t nlen = r8(&r);
+    if (r.bad || nlen >= PROTO_ROOM_NAME_LEN) return MONO_EINVAL;
+    char name[PROTO_ROOM_NAME_LEN];
+    r_bytes(&r, name, nlen);
+    name[nlen] = '\0';
+    uint16_t max_players = r16(&r);
+    uint8_t priv = r8(&r);
+    uint8_t flags = r8(&r);
+    int32_t cash = ri32(&r);
+    uint32_t blen = r32(&r);
+    if (r.bad || blen > PROTO_MAX_ROOM_BOARD) return MONO_EINVAL;
+    if ((size_t)blen > r.len - r.n) return MONO_EINVAL;
+    char *bt = NULL;
+    if (blen) {
+        bt = malloc((size_t)blen + 1);
+        if (!bt) return MONO_ENOMEM;
+        memcpy(bt, m->body + r.n, blen);
+        bt[blen] = '\0';
+    }
+    mono_str_copy(out->name, sizeof out->name, name);
+    out->max_players = max_players;
+    out->is_private = priv ? 1 : 0;
+    out->allow_mortgage = (flags & 1u) ? 1 : 0;
+    out->rent_in_jail = (flags & 2u) ? 1 : 0;
+    out->auction_on_decline = (flags & 4u) ? 1 : 0;
+    out->vacation_pot = (flags & 8u) ? 1 : 0;
+    out->start_cash = cash;
+    if (board_text) *board_text = bt; else free(bt);
+    if (board_len) *board_len = (size_t)blen;
+    return MONO_OK;
+}
+
+size_t proto_build_room_created(uint8_t *buf, size_t cap, const char *code)
+{
+    if (!buf || !code) return 0;
+    size_t clen = strnlen(code, MONO_ROOM_LEN - 1);
+    W w = { buf, cap, 0 };
+    if (!w8(&w, MSG_ROOM_CREATED) || !w8(&w, (uint8_t)clen) ||
+        !w_bytes(&w, code, clen))
+        return 0;
+    return w.n;
+}
+
+MonoStatus proto_read_room_created(const ProtoMsg *m, char *code, size_t cap)
+{
+    if (!m || !code || !cap) return MONO_EINVAL;
+    code[0] = '\0';
+    R r = { m->body, m->body_len, 0, 0 };
+    uint8_t clen = r8(&r);
+    if (r.bad || clen >= MONO_ROOM_LEN) return MONO_EINVAL;
+    if ((size_t)clen > r.len - r.n) return MONO_EINVAL;
+    char tmp[MONO_ROOM_LEN];
+    r_bytes(&r, tmp, clen);
+    tmp[clen] = '\0';
+    if (r.bad) return MONO_EINVAL;
+    mono_str_copy(code, cap, tmp);
     return MONO_OK;
 }
