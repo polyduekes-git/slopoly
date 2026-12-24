@@ -3,7 +3,7 @@
 // Background field with 6 named patterns and smooth crossfade transitions:
 //   0 swirl    - domain-warped "wet paint" field
 //   1 radial   - concentric rings rotating at different speeds
-//   2 grid     - hard-edged pulsing cells
+//   2 none     - static #3B775D
 //   3 vortex   - swirl with maximum spin and contrast
 //   4 plasma   - flowing silk interference ribbons
 //   5 caustics - shimmering cellular caustic waves
@@ -62,18 +62,6 @@ vec3 radialField(vec2 uv)
     return mix(uCol1, uCol2, m) + uCol3 * 0.28 * smoothstep(0.6, 0.0, r);
 }
 
-vec3 gridField(vec2 uv)
-{
-    vec2 cell = fract(uv * 6.0);
-    vec2 id = floor(uv * 6.0);
-    float wave = sin(id.x * 0.9 + id.y * 1.3 + uTime * 0.4);
-    float edge = step(0.06, min(cell.x, cell.y)) *
-                 step(0.06, min(1.0 - cell.x, 1.0 - cell.y));
-    float lit = step(0.55, 0.5 + 0.5 * wave);
-    vec3 base = mix(uCol1, uCol2, lit);
-    return mix(uCol3 * 0.65, base, edge);
-}
-
 vec3 plasmaField(vec2 uv)
 {
     float t = uTime * 0.45;
@@ -102,7 +90,7 @@ vec3 causticsField(vec2 uv)
 vec3 evalPattern(int pat, vec2 uv)
 {
     if (pat == 1) return radialField(uv);
-    if (pat == 2) return gridField(uv);
+    if (pat == 2) return vec3(0.23137255, 0.46666667, 0.36470588);
     if (pat == 4) return plasmaField(uv);
     if (pat == 5) return causticsField(uv);
     float spin = (pat == 3) ? 1.0 : clamp(uSpin, 0.15, 1.0);

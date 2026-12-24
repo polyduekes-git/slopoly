@@ -912,7 +912,8 @@ static void client_on_message(void *ctx, const uint8_t *data, size_t len)
             s->game = NULL;
         }
         s->game = ng;
-        s->state = SS_ACTIVE;
+        s->has_pending = 0;
+        notify_conn(s, SS_ACTIVE, "active");
         return;
     }
 
@@ -1174,6 +1175,9 @@ MonoStatus session_submit(Session *s, const Action *a)
     if (s->mode == SES_CLIENT) {
         if (!s->client || net_client_state(s->client) != NC_CONNECTED)
             return MONO_EIO;
+        if (s->has_pending && a->type == ACT_ROLL &&
+            s->pending_action.type == ACT_ROLL)
+            return MONO_OK;       // already awaiting this roll's confirmation
         uint8_t buf[1024];
         size_t used = 0;
         MonoStatus st = proto_action_encode(a, buf, sizeof buf, &used);
@@ -1413,6 +1417,11 @@ MonoStatus session_client_set_room(Session *s, const char *room)
     if (!s || s->mode != SES_CLIENT) return MONO_EINVAL;
     mono_normalize_room(room ? room : "", s->client_room, sizeof s->client_room);
     return MONO_OK;
+}
+
+int session_has_pending(const Session *s)
+{
+    return s && s->mode == SES_CLIENT && s->has_pending;
 }
 
 // --- queries --------------------------------------------------------------------

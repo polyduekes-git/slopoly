@@ -47,7 +47,7 @@ program; the look only changes the field and palette.
 |----------|------|
 | `swirl`  | domain-warped "wet paint" field (default) |
 | `radial` | concentric rotating rings |
-| `grid`   | hard-edged pulsing cells |
+| `none`   | static #3B775D |
 | `vortex` | swirl at maximum spin |
 | `plasma` | flowing sine plasma |
 | `caustics` | interfering wave ridges |

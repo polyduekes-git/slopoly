@@ -53,8 +53,10 @@ void main()
 
     vec3 col = sampleCrt(fragTexCoord);
 
-    float scan = sin(fragTexCoord.y * uResolution.y * 3.14159);
-    col *= 1.0 - 0.16 * uIntensity * (0.5 + 0.5 * scan);
+    // Soft, wide 8px scanline bands with a gentle faded trough
+    float scan = 0.5 + 0.5 * sin(fragTexCoord.y * uResolution.y * (3.14159265 / 4.0));
+    float scanStrength = clamp(uIntensity * 1.0, 0.0, 0.28);
+    col *= 1.0 - scanStrength * scan;
 
     float mask = mod(floor(fragTexCoord.x * uResolution.x), 3.0);
     vec3 phosphor = vec3(
@@ -64,7 +66,7 @@ void main()
     );
     col *= mix(vec3(1.0), phosphor, uIntensity);
 
-    col *= 1.0 + 0.12 * uIntensity;
+    col *= 1.0 + 0.5 * scanStrength;
 
     float n = fract(sin(dot(fragTexCoord * (mod(uTime, 100.0) + 1.0), vec2(12.9898, 78.233))) * 43758.5453);
     col += (n - 0.5) * 0.03 * uIntensity;

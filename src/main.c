@@ -238,6 +238,7 @@ static void app_on_conn(void *ctx, SessionState st, const char *detail)
 
 static void close_session(AppState *app)
 {
+    if (app->r) renderer_cancel_predicted_roll(app->r);
     if (app->s) {
         uint64_t tok = session_reconnect_token(app->s);
         if (tok) {
@@ -302,9 +303,11 @@ static void browser_on_message(void *ctx, const uint8_t *data, size_t len)
     }
     case MSG_ROOM_CREATED: {
         char code[MONO_ROOM_LEN];
-        if (proto_read_room_created(&m, code, sizeof code) == MONO_OK)
+        if (proto_read_room_created(&m, code, sizeof code) == MONO_OK) {
             mono_str_copy(app->browser_created_code,
                           sizeof app->browser_created_code, code);
+            app->browser_create_pending = 0;
+        }
         return;
     }
     case MSG_ERROR: {
@@ -768,7 +771,7 @@ static void step_main_screen(AppState *app)
     if (IsKeyPressed(KEY_G)) renderer_cycle_bg_pattern(app->r);
     if (app->menu.mode != 3 && app->browser) close_browser(app);
 
-    if (app->s && app->menu.connecting) {
+    if (app->s) {
         session_tick(app->s, 0);
         SessionState st = session_state(app->s);
         if (st == SS_ACTIVE && session_game(app->s)) {
@@ -880,6 +883,9 @@ static void step_game_screen(AppState *app)
     const GameState *g = session_game(s);
     uint16_t my_seat = session_seat(s);
     renderer_set_local_seat(r, my_seat);
+    if (session_mode(s) == SES_CLIENT && renderer_roll_predicted(r) &&
+        !session_has_pending(s))
+        renderer_cancel_predicted_roll(r);
     int alive = (g && my_seat < g->num_players && !g->players[my_seat].bankrupt);
     int menu_open = (app->draft.view != TRADE_VIEW_CLOSED);
     int game_over = (g && g->phase == PH_GAME_OVER);
@@ -1044,6 +1050,7 @@ static void step_game_screen(AppState *app)
             have_act = 1;
         }
 
+        renderer_draw_prompt(r, g, my_seat);
         renderer_draw_deed_overlay(r, g, board, my_seat, app->inspect_sq);
 
         int bar_btn = renderer_draw_action_bar(r, g, my_seat, app->inspect_sq);
@@ -1078,7 +1085,6 @@ static void step_game_screen(AppState *app)
             }
         }
 
-        renderer_draw_prompt(r, g, my_seat);
         if (g->current == my_seat) renderer_draw_card_anim(r, g);
         renderer_draw_ping(r, session_ping_ms(s));
 
@@ -1165,7 +1171,12 @@ static void step_game_screen(AppState *app)
         return;
     }
 
-    if (have_act) session_submit(s, &pending_act);
+    if (have_act) {
+        MonoStatus ast = session_submit(s, &pending_act);
+        if (ast == MONO_OK && pending_act.type == ACT_ROLL &&
+            session_mode(s) == SES_CLIENT)
+            renderer_predict_roll(r);
+    }
 
     // Bots act on their turn (offline or host). Rolling and ending the turn
     // are paced with a random host-side delay so play feels human; the delay

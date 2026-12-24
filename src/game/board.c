@@ -498,7 +498,7 @@ static int parse_directive(ParseCtx *ctx, const Fields *f)
     }
 
     // look | <pattern> | <col1> | <col2> | <col3> | <contrast> | <spin>
-    // pattern: swirl (default) | radial | grid | vortex
+    // pattern: swirl (default) | radial | none | vortex
     if (!strcmp(f->key, "look")) {
         if (!b) return 0;
         BoardLook *L = &b->look;
@@ -506,6 +506,7 @@ static int parse_directive(ParseCtx *ctx, const Fields *f)
         L->pattern = 0;
         for (int i = 0; i < BG_PATTERN_COUNT; i++)
             if (!strcmp(f->f1, names[i])) { L->pattern = (uint8_t)i; break; }
+        if (!strcmp(f->f1, "grid")) L->pattern = 2;   // legacy alias for none
         L->col1 = (uint32_t)strtoul(f->f2, NULL, 0) & 0xFFFFFFu;
         L->col2 = (uint32_t)strtoul(f->f3, NULL, 0) & 0xFFFFFFu;
         L->col3 = (uint32_t)strtoul(f->f4, NULL, 0) & 0xFFFFFFu;

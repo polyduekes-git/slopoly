@@ -173,6 +173,12 @@ int renderer_draw_bankrupt_confirm(Renderer *r);
 // Returns 1 if the user clicked the dice/roll area while `can_roll` is true.
 int renderer_draw_dice(Renderer *r, const GameState *g, int can_roll);
 
+// Local-client roll prediction: start the dice animation immediately, consume
+// the authoritative EV_DICE when it arrives, or cancel on rejection/disconnect.
+void renderer_predict_roll(Renderer *r);
+void renderer_cancel_predicted_roll(Renderer *r);
+int  renderer_roll_predicted(const Renderer *r);
+
 // 3D-depth deed-card overlay (PH_BUY only shown to active player `my_seat`).
 void renderer_draw_deed_overlay(Renderer *r, const GameState *g, const Board *b,
                                 uint16_t my_seat, int inspect_sq);

@@ -56,7 +56,7 @@ typedef struct {
 
 // Background look: palette + pattern for the renderer's bg shader. Selected
 // by the board's `look` directive; defaults are the classic navy board.
-#define BG_PATTERNS  { "swirl", "radial", "grid", "vortex", "plasma", "caustics" }
+#define BG_PATTERNS  { "swirl", "radial", "none", "vortex", "plasma", "caustics" }
 #define BG_PATTERN_COUNT 6
 
 typedef struct {
@@ -124,7 +124,7 @@ extern const char *DECK_NAMES[DECK_COUNT];
 //
 //   name     | <board name>
 //   look     | <pattern> | <col1 0xRRGGBB> | <col2> | <col3> | <contrast> | <spin>
-//             patterns: swirl (default) radial grid vortex plasma caustics
+//             patterns: swirl (default) radial none vortex plasma caustics
 //   group    | <name> | <0xRRGGBB>
 //   go | jail | parking | gotojail | fortune | treasury
 //            | <label>

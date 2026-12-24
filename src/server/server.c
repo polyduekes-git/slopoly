@@ -8,7 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <time.h>
@@ -520,8 +522,38 @@ static void feed_ws_detect(NetServerImpl *s, Conn *c)
     }
 }
 
+static int http_header_value(const char *req, size_t len, const char *name,
+                             char *out, size_t cap)
+{
+    size_t name_len = strlen(name);
+    const char *p = req;
+    const char *end = req + len;
+    while (p < end) {
+        const char *line_end = memchr(p, '\n', (size_t)(end - p));
+        if (!line_end) line_end = end;
+        if ((size_t)(line_end - p) > name_len &&
+            strncasecmp(p, name, name_len) == 0 && p[name_len] == ':') {
+            const char *v = p + name_len + 1;
+            while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+            const char *ve = line_end;
+            while (ve > v && (ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t'))
+                ve--;
+            size_t n = (size_t)(ve - v);
+            if (n >= cap) n = cap ? cap - 1 : 0;
+            if (cap) {
+                memcpy(out, v, n);
+                out[n] = '\0';
+            }
+            return 1;
+        }
+        if (line_end == end) break;
+        p = line_end + 1;
+    }
+    return 0;
+}
+
 static int send_http_file(NetServerImpl *s, Conn *c, const char *path,
-                          const char *ctype)
+                          const char *ctype, const char *req, size_t req_len)
 {
     char full[256];
     FILE *fp = fopen(path, "rb");
@@ -531,19 +563,65 @@ static int send_http_file(NetServerImpl *s, Conn *c, const char *path,
     }
     if (!fp) return 0;
 
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0) { fclose(fp); return 0; }
     if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
     long fsz = ftell(fp);
     if (fsz < 0 || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return 0; }
     size_t blen = (size_t)fsz;
 
-    char hdr[256];
+    char etag[80];
+    snprintf(etag, sizeof etag, "\"%llx-%llx-%llx\"",
+             (unsigned long long)st.st_size,
+             (unsigned long long)st.st_mtim.tv_sec,
+             (unsigned long long)st.st_mtim.tv_nsec);
+    struct tm tmv;
+    char lmod[64] = "";
+    if (gmtime_r(&st.st_mtime, &tmv))
+        strftime(lmod, sizeof lmod, "%a, %d %b %Y %H:%M:%S GMT", &tmv);
+
+    int not_modified = 0;
+    char hval[256];
+    if (req && req_len &&
+        http_header_value(req, req_len, "If-None-Match", hval, sizeof hval)) {
+        if (strstr(hval, etag)) not_modified = 1;
+    } else if (req && req_len &&
+               http_header_value(req, req_len, "If-Modified-Since",
+                                 hval, sizeof hval)) {
+        if (lmod[0] && strcmp(hval, lmod) == 0) not_modified = 1;
+    }
+
+    if (not_modified) {
+        char hdr[512];
+        int hlen = snprintf(hdr, sizeof hdr,
+                            "HTTP/1.1 304 Not Modified\r\n"
+                            "ETag: %s\r\n"
+                            "Last-Modified: %s\r\n"
+                            "Cache-Control: no-cache\r\n"
+                            "Connection: close\r\n\r\n",
+                            etag, lmod);
+        if (hlen <= 0 || !out_reserve(s, c, (size_t)hlen)) {
+            fclose(fp);
+            return -1;
+        }
+        memcpy(c->out + c->out_len, hdr, (size_t)hlen);
+        c->out_len += (size_t)hlen;
+        fclose(fp);
+        c->state = CS_CLOSING;
+        flush_out(s, c);
+        return 1;
+    }
+
+    char hdr[512];
     int hlen = snprintf(hdr, sizeof hdr,
                         "HTTP/1.1 200 OK\r\n"
                         "Content-Type: %s\r\n"
                         "Content-Length: %zu\r\n"
                         "Cache-Control: no-cache\r\n"
+                        "ETag: %s\r\n"
+                        "Last-Modified: %s\r\n"
                         "Connection: close\r\n\r\n",
-                        ctype, blen);
+                        ctype, blen, etag, lmod);
     if (hlen <= 0 || !out_reserve(s, c, (size_t)hlen + blen)) {
         fclose(fp);
         return -1;
@@ -585,7 +663,8 @@ static void send_http_404(NetServerImpl *s, Conn *c)
     flush_out(s, c);
 }
 
-static void handle_http_get(NetServerImpl *s, Conn *c, const char *url)
+static void handle_http_get(NetServerImpl *s, Conn *c, const char *url,
+                            const char *req, size_t req_len)
 {
     static const struct {
         const char *url;
@@ -601,7 +680,8 @@ static void handle_http_get(NetServerImpl *s, Conn *c, const char *url)
 
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         if (strcmp(url, routes[i].url) == 0) {
-            int r = send_http_file(s, c, routes[i].file, routes[i].ctype);
+            int r = send_http_file(s, c, routes[i].file, routes[i].ctype,
+                                   req, req_len);
             if (r > 0) return;
             if (r < 0) { drop_conn(s, c, 1); return; }
             break;
@@ -636,7 +716,7 @@ static void feed_ws_handshake(NetServerImpl *s, Conn *c)
                         }
                         url[ulen] = '\0';
                         consume(c, i + 4);
-                        handle_http_get(s, c, url);
+                        handle_http_get(s, c, url, (const char *)p, i + 4);
                         return;
                     }
                     drop_conn(s, c, 1);

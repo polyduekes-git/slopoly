@@ -115,6 +115,8 @@ int main(void)
     FATAL(session_state(client) == SS_ACTIVE, "client became active");
     CHECK(session_seat(client) == 1, "client got seat 1");
     CHECK(clog.errors == 0, "no client errors");
+    CHECK(clog.last_detail && strcmp(clog.last_detail, "active") == 0,
+          "active state callback fired (token persistence hook)");
 
     // --- lobby disconnect removes seat and frees name for reconnect ----------
     session_destroy(client);
@@ -251,8 +253,15 @@ int main(void)
     }
     if (session_game(host)->current == 1 && session_game(host)->phase == PH_ROLL) {
         Action croll = { .type = ACT_ROLL, .player = 1 };
+        uint32_t seq_before = session_game(host)->seq;
+        CHECK(session_has_pending(client) == 0, "client has no pending action initially");
         CHECK(session_submit(client, &croll) == MONO_OK, "reconnected client submits roll");
+        CHECK(session_has_pending(client) == 1, "roll is marked pending");
+        CHECK(session_submit(client, &croll) == MONO_OK, "duplicate roll is ignored");
         pump(host, client, 80);
+        CHECK(session_has_pending(client) == 0, "pending clears after host applied");
+        CHECK(session_game(host)->seq == seq_before + 1,
+              "duplicate roll produced only one host action");
         CHECK(same_money(session_game(host), session_game(client)),
               "host and reconnected client agree after client action");
     }

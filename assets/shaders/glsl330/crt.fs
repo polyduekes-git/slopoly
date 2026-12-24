@@ -50,9 +50,10 @@ void main()
 
     vec3 col = sampleCrt(fragTexCoord);
 
-    // Scanlines
-    float scan = sin(fragTexCoord.y * uResolution.y * 3.14159);
-    col *= 1.0 - 0.16 * uIntensity * (0.5 + 0.5 * scan);
+    // Soft, wide 8px scanline bands with a gentle faded trough
+    float scan = 0.5 + 0.5 * sin(fragTexCoord.y * uResolution.y * (3.14159265 / 4.0));
+    float scanStrength = clamp(uIntensity * 1.0, 0.0, 0.28);
+    col *= 1.0 - scanStrength * scan;
 
     // Subtle RGB phosphor aperture grille
     float mask = mod(floor(fragTexCoord.x * uResolution.x), 3.0);
@@ -63,8 +64,8 @@ void main()
     );
     col *= mix(vec3(1.0), phosphor, uIntensity);
 
-    // Slight CRT contrast/brightness compensation so scanlines don't dim the image
-    col *= 1.0 + 0.12 * uIntensity;
+    // Gentle brightness compensation so scanlines don't dim the image
+    col *= 1.0 + 0.5 * scanStrength;
 
     // Fine grain
     float n = fract(sin(dot(fragTexCoord * (uTime + 1.0), vec2(12.9898, 78.233))) * 43758.5453);
