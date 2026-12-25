@@ -379,14 +379,14 @@ Renderer *renderer_create(int width, int height, const char *title,
 
 #if defined(PLATFORM_WEB)
     // Keep text sharp by default on mobile/web; C toggles CRT back on.
-    r->crt_intensity = 0.10f;
+    r->crt_intensity = 0.0f;
 #else
     r->crt_intensity = 0.15f;
 #endif
 
-    const char *font_path = resolve_asset("assets/fonts/PixelifySans.ttf", rbuf, sizeof rbuf);
+    const char *font_path = resolve_asset("assets/fonts/ChakraPetch-Bold.ttf", rbuf, sizeof rbuf);
     if (!FileExists(font_path))
-        font_path = resolve_asset("assets/fonts/PixelifySans[wght].ttf", rbuf, sizeof rbuf);
+        font_path = resolve_asset("assets/fonts/ChakraPetch-Regular.ttf", rbuf, sizeof rbuf);
     if (!FileExists(font_path))
         font_path = resolve_asset("assets/fonts/mono.ttf", rbuf, sizeof rbuf);
     r->font = LoadFontEx(font_path, 24, NULL, 0);
@@ -394,22 +394,12 @@ Renderer *renderer_create(int width, int height, const char *title,
     else r->custom_font = 1;
     SetTextureFilter(r->font.texture, TEXTURE_FILTER_BILINEAR);
 
-    const char *small_path = resolve_asset("assets/fonts/ChakraPetch-Bold.ttf", rbuf, sizeof rbuf);
-    if (!FileExists(small_path))
-        small_path = resolve_asset("assets/fonts/ChakraPetch-Regular.ttf", rbuf, sizeof rbuf);
-    if (!FileExists(small_path))
-        small_path = resolve_asset("assets/fonts/mono.ttf", rbuf, sizeof rbuf);
-    r->fontSmall = LoadFontEx(small_path, 18, NULL, 0);
+    r->fontSmall = LoadFontEx(font_path, 18, NULL, 0);
     if (r->fontSmall.texture.id == 0) r->fontSmall = r->font;
     else r->custom_font_small = 1;
     SetTextureFilter(r->fontSmall.texture, TEXTURE_FILTER_BILINEAR);
 
-    const char *title_path = resolve_asset("assets/fonts/PixelifySans.ttf", rbuf, sizeof rbuf);
-    if (!FileExists(title_path))
-        title_path = resolve_asset("assets/fonts/PixelifySans[wght].ttf", rbuf, sizeof rbuf);
-    if (!FileExists(title_path))
-        title_path = resolve_asset("assets/fonts/mono.ttf", rbuf, sizeof rbuf);
-    r->fontTitle = LoadFontEx(title_path, 36, NULL, 0);
+    r->fontTitle = LoadFontEx(font_path, 36, NULL, 0);
     if (r->fontTitle.texture.id == 0) r->fontTitle = r->font;
     else r->custom_font_title = 1;
     SetTextureFilter(r->fontTitle.texture, TEXTURE_FILTER_BILINEAR);
@@ -615,6 +605,47 @@ static Font pick_font(Renderer *r, float size)
     return r->fontSmall;
 }
 
+// Largest font size <= max_size that fits the given text inside maxw x maxh.
+// Handles up to three newline-separated lines (matching wrap_text()).
+static float text_fit_size(Renderer *r, const char *text, float maxw, float maxh,
+                           float max_size, float min_size)
+{
+    if (!r || !text || !text[0]) return max_size;
+    if (max_size < min_size) max_size = min_size;
+    if (maxw < 1.0f) maxw = 1.0f;
+    if (maxh < 1.0f) maxh = 1.0f;
+
+    int lines = 1;
+    for (const char *p = text; *p; p++)
+        if (*p == '\n') lines++;
+    if (lines > 3) lines = 3;
+
+    for (float s = max_size; s >= min_size; s -= 0.5f) {
+        Font f = pick_font(r, s);
+        const char *p = text;
+        int ok = 1;
+        char buf[160];
+        for (int l = 0; l < lines; l++) {
+            size_t n = 0;
+            while (*p && *p != '\n' && n + 1 < sizeof buf)
+                buf[n++] = *p++;
+            if (*p == '\n') p++;
+            buf[n] = '\0';
+            Vector2 ts = MeasureTextEx(f, buf, s, 1.0f);
+            if (ts.x > maxw || ts.y > maxh) { ok = 0; break; }
+        }
+        if (ok && (float)lines * (s + 1.0f) <= maxh) return s;
+    }
+    return min_size;
+}
+
+static float button_fit_size(Renderer *r, const char *label, Rectangle rc)
+{
+    float maxh = rc.height - 4.0f;
+    float start = clampf(rc.height * 0.56f, 10.0f, 26.0f);
+    return text_fit_size(r, label, rc.width - 8.0f, maxh, start, 9.0f);
+}
+
 static void draw_text_crisp(Font font, const char *text, Vector2 pos,
                             float size, Color color)
 {
@@ -625,6 +656,14 @@ static void draw_text_crisp(Font font, const char *text, Vector2 pos,
     DrawTextEx(font, text, (Vector2){ p.x + 2.0f, p.y + 3.0f }, size, 1.0f, sh);
     DrawTextEx(font, text, (Vector2){ p.x + 1.0f, p.y + 2.0f }, size, 1.0f, sh);
     // Slight horizontal overstrike makes monospace strokes noticeably bolder.
+    DrawTextEx(font, text, (Vector2){ p.x + 0.8f, p.y }, size, 1.0f, color);
+    DrawTextEx(font, text, p, size, 1.0f, color);
+}
+
+static void draw_text_paper(Font font, const char *text, Vector2 pos,
+                            float size, Color color)
+{
+    Vector2 p = { (float)(int)(pos.x + 0.5f), (float)(int)(pos.y + 0.5f) };
     DrawTextEx(font, text, (Vector2){ p.x + 0.8f, p.y }, size, 1.0f, color);
     DrawTextEx(font, text, p, size, 1.0f, color);
 }
@@ -640,7 +679,9 @@ static int draw_button_ex(Renderer *r, Rectangle rc, const char *label,
                           float font_size, Color base_col, Color border_col,
                           int enabled, float alpha)
 {
+    (void)font_size;
     if (alpha <= 0.001f) return 0;
+    float fs = button_fit_size(r, label, rc);
     Vector2 mp = GetMousePosition();
     int hov = enabled && CheckCollisionPointRec(mp, rc);
     float lift = hov ? -2.0f : 0.0f;
@@ -658,12 +699,12 @@ static int draw_button_ex(Renderer *r, Rectangle rc, const char *label,
                                                  : (Color){ 125, 138, 145, 255 },
                                          alpha));
 
-    Font f = pick_font(r, font_size);
-    Vector2 ts = MeasureTextEx(f, label, font_size, 1.0f);
+    Font f = pick_font(r, fs);
+    Vector2 ts = MeasureTextEx(f, label, fs, 1.0f);
     draw_text_crisp(f, label,
                     (Vector2){ rc.x + (rc.width - ts.x) * 0.5f,
                                rc.y + lift + (rc.height - ts.y) * 0.5f },
-                    font_size,
+                    fs,
                     fade_col(enabled ? (Color){ 244, 238, 224, 255 }
                                      : (Color){ 150, 162, 168, 255 }, alpha));
 
@@ -674,7 +715,8 @@ static int draw_button_sz(Renderer *r, Rectangle rc, const char *label,
                           float font_size, Color base_col, Color border_col,
                           int enabled)
 {
-    return draw_button_ex(r, rc, label, font_size, base_col, border_col,
+    (void)font_size;
+    return draw_button_ex(r, rc, label, 0.0f, base_col, border_col,
                           enabled, 1.0f);
 }
 
@@ -682,16 +724,8 @@ static int draw_button_fit(Renderer *r, Rectangle rc, const char *label,
                            float max_font, Color base_col, Color border_col,
                            int enabled, float alpha)
 {
-    float fs = max_font;
-    float maxw = rc.width - 8.0f;
-    Font f = pick_font(r, fs);
-    Vector2 ts = MeasureTextEx(f, label, fs, 1.0f);
-    while (fs > 10.0f && ts.x > maxw) {
-        fs -= 1.0f;
-        f = pick_font(r, fs);
-        ts = MeasureTextEx(f, label, fs, 1.0f);
-    }
-    return draw_button_ex(r, rc, label, fs, base_col, border_col, enabled, alpha);
+    (void)max_font;
+    return draw_button_ex(r, rc, label, 0.0f, base_col, border_col, enabled, alpha);
 }
 
 static int draw_button(Renderer *r, Rectangle rc, const char *label,
@@ -1478,7 +1512,7 @@ void renderer_on_events(Renderer *r, const GameState *g,
             snprintf(buf, sizeof buf, "%s rolled %u + %u%s",
                      pname(g, e->player), d0, d1,
                      d0 == d1 ? " (doubles!)" : "");
-            log_push(r, (Color){ 179, 192, 196, 255 }, buf);
+            log_push(r, (Color){ 232, 236, 232, 255 }, buf);
             break;
         }
         case EV_PASS_GO:
@@ -1562,7 +1596,7 @@ void renderer_on_events(Renderer *r, const GameState *g,
         case EV_MORTGAGE:
             snprintf(buf, sizeof buf, "%s mortgaged %s (+$%d)",
                      pname(g, e->player), sqname_line(g->board, e->other), e->value);
-            log_push(r, (Color){ 179, 192, 196, 255 }, buf);
+            log_push(r, (Color){ 232, 236, 232, 255 }, buf);
             break;
         case EV_AUCTION:
             snprintf(buf, sizeof buf, "Auction started for %s", sqname_line(g->board, e->other));
@@ -1576,7 +1610,7 @@ void renderer_on_events(Renderer *r, const GameState *g,
         case EV_AUCTION_LOST:
             renderer_trigger_dissolve(r, e->other);
             snprintf(buf, sizeof buf, "%s went unsold", sqname_line(g->board, e->other));
-            log_push(r, (Color){ 179, 192, 196, 255 }, buf);
+            log_push(r, (Color){ 232, 236, 232, 255 }, buf);
             break;
         case EV_TRADE_OFFER:
             snprintf(buf, sizeof buf, "%s offered trade to %s",
@@ -1591,7 +1625,7 @@ void renderer_on_events(Renderer *r, const GameState *g,
         case EV_TRADE_REJECT:
             snprintf(buf, sizeof buf, "%s declined %s's trade",
                      pname(g, e->other), pname(g, e->player));
-            log_push(r, (Color){ 179, 192, 196, 255 }, buf);
+            log_push(r, (Color){ 232, 236, 232, 255 }, buf);
             break;
         case EV_BANKRUPT:
             r->glitch = 1.0f;
@@ -1608,7 +1642,7 @@ void renderer_on_events(Renderer *r, const GameState *g,
             renderer_trigger_dissolve(r, e->other);
             snprintf(buf, sizeof buf, "%s destroyed %s (+$%d)",
                      pname(g, e->player), sqname_line(g->board, e->other), e->value);
-            log_push(r, (Color){ 179, 192, 196, 255 }, buf);
+            log_push(r, (Color){ 232, 236, 232, 255 }, buf);
             break;
         case EV_GAME_OVER:
             r->glitch = 0.8f;
@@ -1795,6 +1829,62 @@ static void board_inner_area(const Board *b, float *ix, float *iy,
                              float *iw, float *ih)
 {
     board_inner_area_cells(board_per_side(b) + 1, ix, iy, iw, ih);
+}
+
+typedef struct {
+    Rect log_box;
+    Rect dice_box;
+    Rect primary;
+    Rect secondary;
+    int rows;
+} DesktopLayout;
+
+static DesktopLayout desktop_layout(const Renderer *r, const Board *b)
+{
+    const float gap = 8.0f;
+    const float bar_h = 34.0f;
+    const float primary_h = 36.0f;
+    const float secondary_h = 32.0f;
+    const float row_h = 24.0f;
+    const float header_h = 30.0f;
+    const float dice_gap = 8.0f;
+    const float dice_h = 62.0f;
+    const float dice_pad = 10.0f;
+
+    float ix, iy, iw, ih;
+    board_inner_area(b, &ix, &iy, &iw, &ih);
+
+    DesktopLayout D;
+    memset(&D, 0, sizeof D);
+
+    float bar_y = iy + ih - 8.0f - bar_h;
+    float e = smooth_anim(r ? r->secondary_anim : 0.0f);
+    float off = (secondary_h + gap) * e;
+    float primary_y = bar_y - gap - primary_h - off;
+    D.primary = (Rect){ ix + 10.0f, primary_y, iw - 20.0f, primary_h };
+    D.secondary = (Rect){ ix + 10.0f, primary_y + primary_h + gap,
+                          iw - 20.0f, secondary_h * e };
+
+    float base_bottom = bar_y - gap - primary_h - gap;
+    float base_h = header_h + (float)LOG_BOX_ROWS * row_h +
+                   dice_gap + dice_h + dice_pad;
+    float log_top = base_bottom - base_h;
+    if (log_top < iy + 8.0f) log_top = iy + 8.0f;
+    float log_bottom = primary_y - gap;
+    float min_h = header_h + row_h + dice_gap + dice_h + dice_pad;
+    if (log_bottom < log_top + min_h) log_bottom = log_top + min_h;
+
+    float bw = clampf(iw * 0.42f, 260.0f, 460.0f);
+    float x = ix + (iw - bw) * 0.5f;
+    D.log_box = (Rect){ x, log_top, bw, log_bottom - log_top };
+    D.dice_box = (Rect){ x + (bw - 132.0f) * 0.5f,
+                         log_bottom - dice_pad - dice_h,
+                         132.0f, dice_h };
+
+    float rows_h = D.dice_box.y - dice_gap - (log_top + header_h);
+    D.rows = (int)(rows_h / row_h);
+    if (D.rows < 1) D.rows = 1;
+    return D;
 }
 
 static Rect square_rect(const Board *b, int sq, float inset)
@@ -2022,7 +2112,10 @@ void renderer_draw_board(Renderer *r, const GameState *g, const Board *b,
                                      (Color){ 61, 77, 87, 210 });
             }
 
-            wrap_text(r->fontSmall, q->name, text_rc, 18.0f, WHITE);
+            float tile_max_fs = clampf(text_rc.h * 0.42f, 9.0f, 24.0f);
+            float tile_fs = text_fit_size(r, q->name, text_rc.w - 6.0f,
+                                          text_rc.h - 5.0f, tile_max_fs, 9.0f);
+            wrap_text(pick_font(r, tile_fs), q->name, text_rc, tile_fs, WHITE);
 
             if (o->houses > 0 && o->houses < 5) {
                 for (int h = 0; h < o->houses; h++)
@@ -2238,7 +2331,7 @@ void renderer_draw_players(Renderer *r, const GameState *g, uint16_t my_seat)
     }
 
     int has_more = ((int)g->num_players > n_shown);
-    float card_w = 270.0f;
+    float card_w = 285.0f;
     float card_x = ix + iw - card_w;
     float card_y = iy + 30.0f;
     float card_h = (float)(n_shown + (has_more ? 1 : 0)) * 28.0f + 18.0f;
@@ -2273,7 +2366,10 @@ void renderer_draw_players(Renderer *r, const GameState *g, uint16_t my_seat)
                  p->name, money,
                  p->bankrupt ? " (out)" : p->in_jail ? " (jail)" : "",
                  (!p->is_bot && !p->connected) ? " [dc]" : "");
-        float tw = MeasureTextEx(r->font, line, 22.0f, 1.0f).x;
+        float row_fs = text_fit_size(r, line, card_w - 30.0f, 24.0f,
+                                     clampf(28.0f * 0.86f, 10.0f, 26.0f), 9.0f);
+        Font lf = pick_font(r, row_fs);
+        float tw = MeasureTextEx(lf, line, row_fs, 1.0f).x;
         float tx = right - tw;
         if (tx < card_x + 10.0f) tx = card_x + 10.0f;
         DrawCircle((int)(tx - 14.0f), (int)(y + 13.0f), 7.0f, tc);
@@ -2282,16 +2378,16 @@ void renderer_draw_players(Renderer *r, const GameState *g, uint16_t my_seat)
                                            : Fade(BLACK, 0.6f));
         Color text_col = p->bankrupt ? (Color){ 125, 138, 145, 180 } : WHITE;
         if (seat == my_seat) text_col = tc;
-        draw_text_crisp(r->font, line, (Vector2){ tx, y }, 22.0f, text_col);
+        draw_text_crisp(lf, line, (Vector2){ tx, y }, row_fs, text_col);
         y += 28.0f;
     }
 
     if (has_more && y + 20.0f <= max_y) {
         const char *more = TextFormat("... +%u more",
                                       (unsigned)(g->num_players - (uint16_t)n_shown));
-        float tw = MeasureTextEx(r->fontSmall, more, 17.0f, 1.0f).x;
-        draw_text_crisp(r->fontSmall, more, (Vector2){ right - tw, y }, 17.0f,
-                        (Color){ 179, 192, 196, 255 });
+        float tw = MeasureTextEx(r->fontSmall, more, 18.0f, 1.0f).x;
+        draw_text_crisp(r->fontSmall, more, (Vector2){ right - tw, y }, 18.0f,
+                        (Color){ 232, 236, 232, 255 });
     }
 }
 
@@ -2339,15 +2435,23 @@ void renderer_draw_prompt(Renderer *r, const GameState *g, uint16_t my_seat)
 
     Rect br;
     board_bounds(&br);
-    float size = 26.0f;
-    Vector2 ts = MeasureTextEx(r->font, prompt, size, 1.0f);
-    while (size > 16.0f && ts.x > br.w - 40.0f) {
-        size -= 1.0f;
-        ts = MeasureTextEx(r->font, prompt, size, 1.0f);
+    float max_fs = clampf(fminf(br.w, br.h) * 0.035f, 12.0f, 28.0f);
+    float size = text_fit_size(r, prompt, br.w - 40.0f, br.h - 20.0f,
+                               max_fs, 10.0f);
+    Font pf = pick_font(r, size);
+    Vector2 ts = MeasureTextEx(pf, prompt, size, 1.0f);
+    float center_y = br.y + br.h * 0.5f;
+    if (mobile_mode() == 0 && g && g->board) {
+        float ix, iy, iw, ih;
+        board_inner_area(g->board, &ix, &iy, &iw, &ih);
+        DesktopLayout D = desktop_layout(r, g->board);
+        float top = iy;
+        float bottom = D.log_box.y - 8.0f;
+        if (bottom > top + 24.0f) center_y = (top + bottom) * 0.5f;
     }
     Vector2 pos = { br.x + (br.w - ts.x) * 0.5f,
-                    br.y + (br.h - ts.y) * 0.5f };
-    draw_text_crisp(pick_font(r, size), prompt, pos, size, YELLOW);
+                    center_y - ts.y * 0.5f };
+    draw_text_crisp(pf, prompt, pos, size, YELLOW);
 }
 
 static void draw_text_fit(Renderer *r, const char *text, Vector2 pos,
@@ -3179,46 +3283,19 @@ int renderer_draw_action_bar(Renderer *r, const GameState *g, uint16_t my_seat,
                        (Color){ 254, 95, 85, 255 }, can_bankrupt))
         return 11;
 
-    // One edge-aligned action row: property management, purchase, turn actions.
-    float bx = ix + 10.0f;
-    float sy = iy + ih - 122.0f;
     int own_turn = (g->current == my_seat);
-
-    if (alive && own_turn && inspect_sq >= 0 && inspect_sq < g->board->num_squares &&
-        g->own[inspect_sq].owner == my_seat + 1 &&
-        (g->phase == PH_ROLL || g->phase == PH_END_TURN || g->phase == PH_DEBT)) {
-        if (game_can_build(g, my_seat, inspect_sq)) {
-            if (draw_button_sz(r, (Rectangle){ bx, sy, 78.0f, 32.0f },
-                               "Build", 17.0f, (Color){ 40, 120, 72, 245 }, GOLD, 1))
-                return 13;
-            bx += 84.0f;
-        }
-        int sell_bld = game_can_sell(g, my_seat, inspect_sq);
-        int sell_prop = (g->own[inspect_sq].houses == 0);
-        if (sell_bld || sell_prop) {
-            if (draw_button_sz(r, (Rectangle){ bx, sy, 70.0f, 32.0f },
-                               "Sell", 17.0f, (Color){ 110, 74, 34, 245 }, ORANGE, 1))
-                return sell_bld ? 14 : 17;
-            bx += 76.0f;
-        }
-        if (game_can_mortgage(g, my_seat, inspect_sq)) {
-            if (draw_button_sz(r, (Rectangle){ bx, sy, 78.0f, 32.0f },
-                               "Mort", 17.0f, (Color){ 90, 52, 92, 245 }, LIGHTGRAY, 1))
-                return 15;
-            bx += 84.0f;
-        }
-        if (g->own[inspect_sq].mortgaged &&
-            g->players[my_seat].cash >= game_unmortgage_cost(g, inspect_sq)) {
-            if (draw_button_sz(r, (Rectangle){ bx, sy, 88.0f, 32.0f },
-                               "Unmort", 17.0f, (Color){ 42, 92, 130, 245 }, SKYBLUE, 1))
-                return 16;
-            bx += 94.0f;
-        }
-    }
-
+    DesktopLayout D = desktop_layout(r, g->board);
     if (!alive || !own_turn) return 0;
-    float cx = ix + iw * 0.5f, by = iy + ih - 82.0f;
-    if (g->phase == PH_BUY) {
+
+    float cx = ix + iw * 0.5f, by = D.primary.y;
+    if (g->phase == PH_ROLL) {
+        if (!r->dice_predicted &&
+            draw_button_sz(r, (Rectangle){ cx - 90.0f, by, 180.0f, 36.0f },
+                           "ROLL DICE", 19.0f,
+                           (Color){ 230, 157, 53, 255 },
+                           (Color){ 243, 185, 88, 255 }, 1))
+            return 26;
+    } else if (g->phase == PH_BUY) {
         int32_t price = g->board->sq[g->players[my_seat].pos].price;
         int can_buy = g->players[my_seat].cash >= price;
         if (draw_button_sz(r, (Rectangle){ cx - 146.0f, by, 138.0f, 36.0f },
@@ -3233,28 +3310,40 @@ int renderer_draw_action_bar(Renderer *r, const GameState *g, uint16_t my_seat,
         if (draw_button_sz(r, (Rectangle){ cx - 76.0f, by, 152.0f, 36.0f },
                            "End Turn", 19.0f, (Color){ 42, 92, 130, 255 }, GOLD, 1))
             return 22;
-    } else if (g->phase == PH_ROLL && g->players[my_seat].in_jail) {
-        int has_card = g->players[my_seat].jail_cards > 0;
-        if (has_card &&
-            draw_button_sz(r, (Rectangle){ cx - 155.0f, by + 40.0f, 145.0f, 30.0f },
-                           "Use Jail Card", 17.0f, (Color){ 46, 130, 82, 255 }, GOLD, 1))
-            return 24;
-        if (g->players[my_seat].cash >= g->rules.jail_fine) {
-            float fx = cx + 10.0f, fy = by + 40.0f;
-            if (!has_card) {
-                float dice_cy = iy + ih - (iw < 800.0f ? 225.0f : 142.0f);
-                fx = cx - 72.5f;
-                fy = dice_cy + 40.0f + 26.0f + 8.0f;
-            }
-            if (draw_button_sz(r, (Rectangle){ fx, fy, 145.0f, 30.0f },
-                               TextFormat("Pay Fine $%d", g->rules.jail_fine), 17.0f,
-                               (Color){ 120, 82, 32, 255 }, YELLOW, 1))
-                return 23;
-        }
     } else if (g->phase == PH_CARD) {
         if (draw_button_sz(r, (Rectangle){ cx - 72.0f, by, 144.0f, 36.0f },
                            "Continue", 19.0f, (Color){ 46, 130, 82, 255 }, GOLD, 1))
             return 25;
+    }
+
+    if (r->secondary_anim > 0.01f) {
+        MobileBtn btns[8];
+        int nb = collect_secondary_buttons(g, my_seat, inspect_sq, btns, 8);
+        float e = smooth_anim(r->secondary_anim);
+        float alpha = clampf((e - 0.08f) / 0.55f, 0.0f, 1.0f);
+        if (nb > 0 && alpha > 0.001f && D.secondary.h > 2.0f) {
+            float sh = D.secondary.h;
+            float sbh = sh - 4.0f;
+            if (sbh < 2.0f) sbh = 2.0f;
+            float sby = D.secondary.y + (sh - sbh) * 0.5f;
+            float ngap = 6.0f;
+            float sbw = (D.secondary.w - ngap * (float)(nb - 1)) / (float)nb;
+            float capw = 140.0f;
+            float total = D.secondary.w;
+            if (sbw > capw) {
+                sbw = capw;
+                total = sbw * (float)nb + ngap * (float)(nb - 1);
+            }
+            if (sbw < 20.0f) sbw = 20.0f;
+            float sx = D.secondary.x + (D.secondary.w - total) * 0.5f;
+            float fs = 17.0f * (0.55f + 0.45f * e);
+            for (int i = 0; i < nb; i++) {
+                Rectangle brc = { sx + (float)i * (sbw + ngap), sby, sbw, sbh };
+                if (draw_button_fit(r, brc, btns[i].label, fs,
+                                    btns[i].base, btns[i].border, 1, alpha))
+                    return btns[i].code;
+            }
+        }
     }
     return 0;
 }
@@ -3415,23 +3504,27 @@ int renderer_draw_dice(Renderer *r, const GameState *g, int can_roll)
     ui_layout(r, &L);
     int mobile = (L.mode != 0);
     float ms = mobile_scale();
-    float ix = 0.0f, iy = 0.0f, iw = 0.0f, ih = 0.0f;
     float base_cx, base_cy, die_sz, die_sep;
-    Rectangle hitbox;
+    Rectangle hitbox, dice_rect;
     if (mobile) {
-        base_cx = L.dice_box.x + L.dice_box.w * 0.5f;
-        base_cy = L.dice_box.y + L.dice_box.h * 0.5f;
+        dice_rect = (Rectangle){ L.dice_box.x, L.dice_box.y,
+                                 L.dice_box.w, L.dice_box.h };
+        base_cx = dice_rect.x + dice_rect.width * 0.5f;
+        base_cy = dice_rect.y + dice_rect.height * 0.5f;
         die_sz = clampf(L.dice_box.h * 0.50f, 26.0f * ms, 44.0f * ms);
         die_sep = die_sz * 0.70f;
-        hitbox = (Rectangle){ L.dice_box.x, L.dice_box.y,
-                              L.dice_box.w, L.dice_box.h };
+        hitbox = dice_rect;
     } else {
-        board_inner_area(g->board, &ix, &iy, &iw, &ih);
-        base_cx = ix + iw * 0.5f;
-        base_cy = iy + ih - (iw < 800.0f ? 225.0f : 142.0f);
+        DesktopLayout D = desktop_layout(r, g->board);
+        dice_rect = (Rectangle){ D.dice_box.x, D.dice_box.y,
+                                 D.dice_box.w, D.dice_box.h };
+        base_cx = dice_rect.x + dice_rect.width * 0.5f;
+        base_cy = dice_rect.y + dice_rect.height * 0.5f;
         die_sz = 40.0f;
         die_sep = 28.0f;
-        hitbox = (Rectangle){ base_cx - 72.0f, base_cy - 34.0f, 144.0f, 96.0f };
+        hitbox = (Rectangle){ dice_rect.x - 6.0f, dice_rect.y - 4.0f,
+                              dice_rect.width + 12.0f,
+                              dice_rect.height + 8.0f };
     }
 
     Vector2 mp = GetMousePosition();
@@ -3479,19 +3572,10 @@ int renderer_draw_dice(Renderer *r, const GameState *g, int can_roll)
     }
 
     if (mobile || has_rolled_ever || can_roll || pred) {
-        Rectangle container;
-        float roundness;
-        if (mobile) {
-            container = (Rectangle){ L.dice_box.x, L.dice_box.y,
-                                     L.dice_box.w, L.dice_box.h };
-            roundness = 0.18f;
-        } else {
-            container = (Rectangle){ base_cx - 66, base_cy - 28, 132, 62 };
-            roundness = 0.25f;
-        }
-        DrawRectangleRounded(container, roundness, 6,
+        float roundness = mobile ? 0.18f : 0.25f;
+        DrawRectangleRounded(dice_rect, roundness, 6,
                              Fade(BLACK, hovered ? 0.42f : 0.26f));
-        DrawRectangleRoundedLinesEx(container, roundness, 6,
+        DrawRectangleRoundedLinesEx(dice_rect, roundness, 6,
                                     hovered ? 2.0f : 1.0f,
                                     hovered ? GOLD : Fade(WHITE, 0.22f));
 
@@ -3501,20 +3585,6 @@ int renderer_draw_dice(Renderer *r, const GameState *g, int can_roll)
                     ang0, d0, dbl, hovered);
         draw_die_3d(base_cx + die_sep + ox1, base_cy + dy, die_sz, z1, sx1, sy1,
                     ang1, d1, dbl, hovered);
-
-        if (!mobile && can_roll) {
-            Rectangle pill = { base_cx - 58.0f, base_cy + 40.0f, 116.0f, 26.0f };
-            Color pbg = hovered ? (Color){ 245, 180, 80, 255 }
-                                : (Color){ 230, 157, 53, 235 };
-            DrawRectangleRounded(pill, 0.4f, 4, pbg);
-            DrawRectangleRoundedLinesEx(pill, 0.4f, 4, 1.5f, hovered ? WHITE
-                                                                   : (Color){ 243, 185, 88, 255 });
-            const char *lbl = "ROLL DICE";
-            Vector2 ts = MeasureTextEx(r->fontSmall, lbl, 17.0f, 1.0f);
-            draw_text_crisp(r->fontSmall, lbl,
-                            (Vector2){ pill.x + (pill.width - ts.x) * 0.5f, pill.y + 4.0f },
-                            17.0f, WHITE);
-        }
     }
 
     return can_roll && hovered && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
@@ -3532,7 +3602,7 @@ static void render_deed_to_rt(Renderer *r, const GameState *g, const Board *b, i
     ClearBackground((Color){ 0, 0, 0, 0 });
 
     DrawRectangleRounded((Rectangle){ 4, 4, DEED_W - 8, DEED_H - 8 }, 0.06f, 6,
-                         (Color){ 238, 234, 222, 255 });
+                         (Color){ 242, 235, 220, 255 });
     DrawRectangleRoundedLinesEx((Rectangle){ 4, 4, DEED_W - 8, DEED_H - 8 }, 0.06f, 6,
                                 2.0f, (Color){ 30, 35, 45, 255 });
 
@@ -3541,42 +3611,55 @@ static void render_deed_to_rt(Renderer *r, const GameState *g, const Board *b, i
                  : (q->type == SQ_RAILROAD ? DARKGRAY : (Color){ 60, 120, 150, 255 });
     DrawRectangle(12, 12, DEED_W - 24, 52, header);
     DrawRectangleLines(12, 12, DEED_W - 24, 52, BLACK);
-    wrap_text(r->font, q->name, (Rect){ 14, 16, DEED_W - 28, 44 }, 21.0f, WHITE);
+    float title_max = clampf(52.0f * 0.45f, 10.0f, 24.0f);
+    float title_fs = text_fit_size(r, q->name, DEED_W - 28.0f - 6.0f,
+                                   44.0f - 5.0f, title_max, 9.0f);
+    wrap_text(pick_font(r, title_fs), q->name,
+              (Rect){ 14, 16, DEED_W - 28, 44 }, title_fs, WHITE);
 
+    float body_fs = clampf(fminf((float)(DEED_W - 40) * 0.09f,
+                                 (float)(DEED_H - 130) / 9.0f),
+                           10.0f, 18.0f);
+    float body_line = body_fs * 1.17f;
     int y = 78;
-    DrawTextEx(r->fontSmall, TextFormat("Price: $%d", q->price),
-               (Vector2){ 20, (float)y }, 18.0f, 1.0f, BLACK);
-    y += 24;
+    draw_text_paper(pick_font(r, body_fs), TextFormat("Price: $%d", q->price),
+                    (Vector2){ 20, (float)y }, body_fs, BLACK);
+    y += (int)(body_line + 3.0f);
 
     if (q->type == SQ_PROPERTY) {
         const char *labels[6] = { "Rent", "1 House", "2 Houses", "3 Houses", "4 Houses", "Hotel" };
         for (int i = 0; i < 6; i++) {
-            DrawTextEx(r->fontSmall, TextFormat("%-10s $%d", labels[i], q->rent[i]),
-                       (Vector2){ 20, (float)y }, 17.0f, 1.0f, DARKGRAY);
-            y += 20;
+            draw_text_paper(pick_font(r, body_fs),
+                            TextFormat("%-10s $%d", labels[i], q->rent[i]),
+                            (Vector2){ 20, (float)y }, body_fs, BLACK);
+            y += (int)body_line;
         }
         y += 6;
-        DrawTextEx(r->fontSmall, TextFormat("House cost: $%d", q->house_cost),
-                   (Vector2){ 20, (float)y }, 17.0f, 1.0f, BLACK);
+        draw_text_paper(pick_font(r, body_fs),
+                        TextFormat("House cost: $%d", q->house_cost),
+                        (Vector2){ 20, (float)y }, body_fs, BLACK);
     } else if (q->type == SQ_RAILROAD) {
         for (int i = 0; i < 4; i++) {
-            DrawTextEx(r->fontSmall, TextFormat("%d RR:  $%d", i + 1, q->rent[i]),
-                       (Vector2){ 20, (float)y }, 18.0f, 1.0f, DARKGRAY);
-            y += 22;
+            draw_text_paper(pick_font(r, body_fs),
+                            TextFormat("%d RR:  $%d", i + 1, q->rent[i]),
+                            (Vector2){ 20, (float)y }, body_fs, BLACK);
+            y += (int)(body_line + 2.0f);
         }
     } else if (q->type == SQ_UTILITY) {
-        DrawTextEx(r->fontSmall, TextFormat("1 Util: %dx dice", q->rent[0]),
-                   (Vector2){ 20, (float)y }, 18.0f, 1.0f, DARKGRAY);
-        y += 22;
-        DrawTextEx(r->fontSmall, TextFormat("2 Util: %dx dice", q->rent[1]),
-                   (Vector2){ 20, (float)y }, 18.0f, 1.0f, DARKGRAY);
+        draw_text_paper(pick_font(r, body_fs),
+                        TextFormat("1 Util: %dx dice", q->rent[0]),
+                        (Vector2){ 20, (float)y }, body_fs, BLACK);
+        y += (int)(body_line + 2.0f);
+        draw_text_paper(pick_font(r, body_fs),
+                        TextFormat("2 Util: %dx dice", q->rent[1]),
+                        (Vector2){ 20, (float)y }, body_fs, BLACK);
     }
 
     const char *owner_str = (o->owner == OWNER_NONE) ? "Unowned"
                           : pname(g, o->owner - 1);
-    DrawTextEx(r->fontSmall,
-               TextFormat("Owner: %s%s", owner_str, o->mortgaged ? " [M]" : ""),
-               (Vector2){ 20, (float)(DEED_H - 34) }, 17.0f, 1.0f, BLACK);
+    draw_text_paper(pick_font(r, body_fs),
+                    TextFormat("Owner: %s%s", owner_str, o->mortgaged ? " [M]" : ""),
+                    (Vector2){ 20, (float)(DEED_H - 34) }, body_fs, BLACK);
 
     EndTextureMode();
     BeginTextureMode(r->post);
@@ -3700,11 +3783,19 @@ void renderer_draw_card_anim(Renderer *r, const GameState *g)
     DrawRectangleLinesEx((Rectangle){ cx - cw * 0.5f, cy - ch * 0.5f, cw, ch }, 2.0f,
                          g->card_deck == DECK_FORTUNE ? (Color){ 220, 90, 40, 255 }
                                                       : (Color){ 90, 200, 220, 255 });
-    draw_text_crisp(r->font, deck_name, (Vector2){ cx - cw * 0.5f + 12, cy - ch * 0.5f + 12 }, 22.0f,
-                    g->card_deck == DECK_FORTUNE ? (Color){ 220, 90, 40, 255 }
-                                                 : (Color){ 90, 200, 220, 255 });
-    wrap_text(r->font, c->text, (Rect){ cx - cw * 0.5f + 12, cy - ch * 0.5f + 50, cw - 24, ch - 60 },
-              22.0f, WHITE);
+    float deck_max = clampf(ch * 0.14f, 12.0f, 26.0f);
+    float deck_fs = text_fit_size(r, deck_name, cw - 24.0f, 30.0f, deck_max, 10.0f);
+    Color deck_col = g->card_deck == DECK_FORTUNE ? (Color){ 220, 90, 40, 255 }
+                                                  : (Color){ 90, 200, 220, 255 };
+    draw_text_crisp(pick_font(r, deck_fs), deck_name,
+                    (Vector2){ cx - cw * 0.5f + 12, cy - ch * 0.5f + 12 },
+                    deck_fs, deck_col);
+    float body_max = clampf(ch * 0.14f, 12.0f, 26.0f);
+    float body_fs = text_fit_size(r, c->text, cw - 24.0f - 6.0f,
+                                  ch - 60.0f - 5.0f, body_max, 10.0f);
+    wrap_text(pick_font(r, body_fs), c->text,
+              (Rect){ cx - cw * 0.5f + 12, cy - ch * 0.5f + 50, cw - 24, ch - 60 },
+              body_fs, WHITE);
 }
 
 int renderer_draw_event_log(Renderer *r, const GameState *g, uint16_t my_seat,
@@ -3712,16 +3803,17 @@ int renderer_draw_event_log(Renderer *r, const GameState *g, uint16_t my_seat,
 {
     if (!r) return 0;
 
+    MobileBtn tmp[8];
+    int need_secondary = collect_secondary_buttons(g, my_seat, inspect_sq,
+                                                   tmp, 8) > 0;
+    float target = need_secondary ? 1.0f : 0.0f;
+    float k = 1.0f - expf(-14.0f * r->dt);
+    r->secondary_anim += (target - r->secondary_anim) * k;
+    if (fabsf(target - r->secondary_anim) < 0.002f)
+        r->secondary_anim = target;
+    r->secondary_anim = clampf(r->secondary_anim, 0.0f, 1.0f);
+
     if (mobile_mode() != 0) {
-        MobileBtn tmp[8];
-        int need_secondary = collect_secondary_buttons(g, my_seat, inspect_sq,
-                                                       tmp, 8) > 0;
-        float target = need_secondary ? 1.0f : 0.0f;
-        float k = 1.0f - expf(-14.0f * r->dt);
-        r->secondary_anim += (target - r->secondary_anim) * k;
-        if (fabsf(target - r->secondary_anim) < 0.002f)
-            r->secondary_anim = target;
-        r->secondary_anim = clampf(r->secondary_anim, 0.0f, 1.0f);
         if (!interactive) {
             r->log_dragging = 0;
             r->log_touch_active = 0;
@@ -3747,6 +3839,7 @@ int renderer_draw_event_log(Renderer *r, const GameState *g, uint16_t my_seat,
         float rows_top = box.y + header_h + 4.0f * ms;
         float rows_bottom = dice_rect.y - 6.0f * ms;
         float row_h = 24.0f * ms;
+        float log_fs = clampf(row_h * 0.75f, 10.0f, 20.0f);
         int rows = (int)((rows_bottom - rows_top) / row_h);
         if (rows < 1) rows = 1;
         int max_off = r->log_count > rows ? r->log_count - rows : 0;
@@ -3835,8 +3928,8 @@ int renderer_draw_event_log(Renderer *r, const GameState *g, uint16_t my_seat,
                                     hov ? (Color){ 243, 185, 88, 220 }
                                         : (Color){ 61, 77, 87, 255 });
         draw_text_crisp(r->fontSmall, "LOG",
-                        (Vector2){ box.x + 12.0f * ms, box.y + 6.0f * ms },
-                        16.0f * ms, (Color){ 243, 185, 88, 255 });
+                        (Vector2){ box.x + 12.0f * ms, box.y + 5.0f * ms },
+                        log_fs, (Color){ 243, 185, 88, 255 });
 
         DrawRectangleRounded((Rectangle){ track_x, track_y, track_w, track_h },
                              0.9f, 4, (Color){ 61, 77, 87, 180 });
@@ -3856,8 +3949,8 @@ int renderer_draw_event_log(Renderer *r, const GameState *g, uint16_t my_seat,
         float y = rows_top;
         if (r->log_count == 0) {
             draw_text_crisp(r->fontSmall, "(no events yet)",
-                            (Vector2){ box.x + 12.0f * ms, y }, 16.0f * ms,
-                            (Color){ 179, 192, 196, 255 });
+                            (Vector2){ box.x + 12.0f * ms, y }, log_fs,
+                            (Color){ 232, 236, 232, 255 });
         } else {
             int end = r->log_count - r->log_offset;
             int start = end - rows;
@@ -3865,44 +3958,49 @@ int renderer_draw_event_log(Renderer *r, const GameState *g, uint16_t my_seat,
             for (int i = start; i < end; i++) {
                 draw_text_fit(r, r->log[i].text,
                               (Vector2){ box.x + 12.0f * ms, y },
-                              box.width - 34.0f * ms, 17.0f * ms, r->log[i].color);
+                              box.width - 34.0f * ms, log_fs, r->log[i].color);
                 y += row_h;
             }
         }
         return clicked;
     }
 
-    float ix, iy, iw, ih;
-    board_inner_area(g ? g->board : NULL, &ix, &iy, &iw, &ih);
-
-    float bw = clampf(iw * 0.22f, 175.0f, 235.0f);
-    float row_h = 22.0f;
-    float bh = 30.0f + LOG_BOX_ROWS * row_h + 8.0f;
-    Rectangle box = { ix + (iw - bw) * 0.5f, iy + 38.0f, bw, bh };
+    float row_h = 24.0f;
+    float log_fs = clampf(row_h * 0.75f, 10.0f, 20.0f);
+    DesktopLayout D = desktop_layout(r, g ? g->board : NULL);
+    Rectangle box = { D.log_box.x, D.log_box.y, D.log_box.w, D.log_box.h };
+    Rectangle dice_rect = { D.dice_box.x, D.dice_box.y,
+                            D.dice_box.w, D.dice_box.h };
+    int rows = D.rows;
     r->log_box_rect = box;
+    r->dice_box_rect = dice_rect;
 
     Vector2 mp = GetMousePosition();
-    int hov = interactive && CheckCollisionPointRec(mp, box);
+    Rectangle dice_hit = { dice_rect.x - 6.0f, dice_rect.y - 4.0f,
+                           dice_rect.width + 12.0f, dice_rect.height + 8.0f };
+    int in_dice = CheckCollisionPointRec(mp, dice_hit);
+    int hov = interactive && CheckCollisionPointRec(mp, box) && !in_dice;
     if (!interactive) r->log_dragging = 0;
 
-    int max_off = r->log_count > LOG_BOX_ROWS ? r->log_count - LOG_BOX_ROWS : 0;
+    int max_off = r->log_count > rows ? r->log_count - rows : 0;
     if (interactive && hov) {
         float wheel = GetMouseWheelMove();
         if (wheel > 0.0f) r->log_offset++;
         else if (wheel < 0.0f) r->log_offset--;
     }
 
+    float rows_top = box.y + 30.0f;
     float track_x = box.x + box.width - 11.0f;
-    float track_y = box.y + 30.0f;
+    float track_y = rows_top;
     float track_w = 5.0f;
-    float track_h = box.height - 40.0f;
+    float track_h = (float)rows * row_h;
     Rectangle trackHit = { box.x + box.width - 20.0f, track_y - 2.0f,
                            20.0f, track_h + 4.0f };
     int in_track = interactive && (max_off > 0) &&
                    CheckCollisionPointRec(mp, trackHit);
 
     float thumb_frac = (r->log_count > 0)
-                     ? clampf((float)LOG_BOX_ROWS / (float)r->log_count, 0.18f, 1.0f)
+                     ? clampf((float)rows / (float)r->log_count, 0.18f, 1.0f)
                      : 1.0f;
     float thumb_h = track_h * thumb_frac;
 
@@ -3926,7 +4024,7 @@ int renderer_draw_event_log(Renderer *r, const GameState *g, uint16_t my_seat,
                                     : (Color){ 61, 77, 87, 255 });
 
     draw_text_crisp(r->fontSmall, "LOG",
-                    (Vector2){ box.x + 12.0f, box.y + 6.0f }, 16.0f,
+                    (Vector2){ box.x + 12.0f, box.y + 5.0f }, log_fs,
                     (Color){ 243, 185, 88, 255 });
 
     // Scrollbar track & thumb (top = oldest, bottom = newest)
@@ -3945,18 +4043,18 @@ int renderer_draw_event_log(Renderer *r, const GameState *g, uint16_t my_seat,
                              0.9f, 4, (Color){ 61, 77, 87, 220 });
     }
 
-    float y = box.y + 32.0f;
+    float y = rows_top;
     if (r->log_count == 0) {
         draw_text_crisp(r->fontSmall, "(no events yet)",
-                        (Vector2){ box.x + 12.0f, y }, 16.0f,
-                        (Color){ 179, 192, 196, 255 });
+                        (Vector2){ box.x + 12.0f, y }, log_fs,
+                        (Color){ 232, 236, 232, 255 });
     } else {
         int end = r->log_count - r->log_offset;
-        int start = end - LOG_BOX_ROWS;
+        int start = end - rows;
         if (start < 0) start = 0;
         for (int i = start; i < end; i++) {
             draw_text_fit(r, r->log[i].text, (Vector2){ box.x + 12.0f, y },
-                          box.width - 30.0f, 16.0f, r->log[i].color);
+                          box.width - 30.0f, log_fs, r->log[i].color);
             y += row_h;
         }
     }
@@ -3984,7 +4082,7 @@ int renderer_draw_log_modal(Renderer *r)
     DrawRectangleRoundedLinesEx((Rectangle){ px, py, pw, ph },
                                 0.05f, 6, 2.0f, (Color){ 61, 77, 87, 255 });
 
-    draw_text_crisp(r->font, "EVENT LOG", (Vector2){ px + 18, py + 14 }, 22.0f,
+    draw_text_crisp(r->font, "EVENT LOG", (Vector2){ px + 18, py + 14 }, 24.0f,
                     (Color){ 243, 185, 88, 255 });
     if (draw_button_sz(r, (Rectangle){ px + pw - 44.0f, py + 10.0f, 32.0f, 30.0f },
                        "X", 17.0f, (Color){ 110, 44, 48, 255 }, RED, 1))
@@ -3994,7 +4092,9 @@ int renderer_draw_log_modal(Renderer *r)
     if (wheel > 0.0f) r->log_modal_offset++;
     else if (wheel < 0.0f) r->log_modal_offset--;
 
-    int rows = (int)((ph - 108.0f) / 24.0f);
+    float modal_row_h = 24.0f;
+    float log_fs = clampf(modal_row_h * 0.75f, 10.0f, 20.0f);
+    int rows = (int)((ph - 108.0f) / modal_row_h);
     if (rows < 1) rows = 1;
     if (rows > LOG_MODAL_ROWS) rows = LOG_MODAL_ROWS;
     int max_off = r->log_count > rows ? r->log_count - rows : 0;
@@ -4004,16 +4104,16 @@ int renderer_draw_log_modal(Renderer *r)
     float y = py + 54.0f;
     if (r->log_count == 0) {
         draw_text_crisp(r->font, "No events yet.",
-                        (Vector2){ px + 18, y + 8 }, 20.0f,
-                        (Color){ 179, 192, 196, 255 });
+                        (Vector2){ px + 18, y + 8 }, 24.0f,
+                        (Color){ 232, 236, 232, 255 });
     } else {
         int end = r->log_count - r->log_modal_offset;
         int start = end - rows;
         if (start < 0) start = 0;
         for (int i = start; i < end; i++) {
             draw_text_fit(r, r->log[i].text, (Vector2){ px + 18, y },
-                          pw - 36.0f, 17.0f, r->log[i].color);
-            y += 24.0f;
+                          pw - 36.0f, log_fs, r->log[i].color);
+            y += modal_row_h;
         }
     }
 
@@ -4037,7 +4137,7 @@ int renderer_draw_log_modal(Renderer *r)
     if (cur_page < 1) cur_page = 1;
     draw_text_crisp(r->fontSmall, TextFormat("page %d/%d", cur_page, pages),
                     (Vector2){ px + pw * 0.5f - 28.0f, fy + 8.0f },
-                    17.0f, LIGHTGRAY);
+                    18.0f, LIGHTGRAY);
 
     if (draw_button_sz(r, (Rectangle){ px + pw - 118.0f, fy, 100.0f, 34.0f },
                        "Close", 17.0f, (Color){ 60, 60, 72, 255 }, LIGHTGRAY, 1))
@@ -4053,7 +4153,7 @@ void renderer_draw_ping(Renderer *r, int ping_ms)
     Color col = ping_ms < 60 ? GREEN : (ping_ms < 150 ? YELLOW : RED);
     draw_text_crisp(r->fontSmall, TextFormat("PING: %d ms", ping_ms),
                     (Vector2){ ix + iw - 265.0f, iy + 10.0f },
-                    17.0f, col);
+                    18.0f, col);
 }
 
 void renderer_draw_timers(Renderer *r, int turn_rem_ms, int turn_limit_ms,
@@ -4068,8 +4168,8 @@ void renderer_draw_timers(Renderer *r, int turn_rem_ms, int turn_limit_ms,
         float sec = (float)bid_rem_ms / 1000.0f;
         Color col = sec <= 1.2f ? RED : GOLD;
         const char *txt = TextFormat("BID TIMER: %.1fs", sec);
-        Vector2 ts = MeasureTextEx(r->font, txt, 21.0f, 1.0f);
-        draw_text_crisp(r->font, txt, (Vector2){ cx - ts.x * 0.5f, ty }, 21.0f, col);
+        Vector2 ts = MeasureTextEx(r->font, txt, 24.0f, 1.0f);
+        draw_text_crisp(r->font, txt, (Vector2){ cx - ts.x * 0.5f, ty }, 24.0f, col);
     } else if (turn_rem_ms >= 0) {
         int sec = (turn_rem_ms + 999) / 1000;
         int lim_sec = turn_limit_ms > 0 ? turn_limit_ms / 1000 : 90;
